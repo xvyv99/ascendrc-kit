@@ -1,0 +1,20 @@
+@PACKAGE_INIT@
+
+set(ASCKIT_INCLUDE_DIR  "@PACKAGE_CMAKE_INSTALL_INCLUDEDIR@")
+set(ASCKIT_LIB_DIR      "@PACKAGE_CMAKE_INSTALL_LIBDIR@")
+
+if(NOT CANN_ROOT)
+    if(DEFINED ENV{ASCEND_HOME_PATH})
+        set(CANN_ROOT "$ENV{ASCEND_HOME_PATH}")
+    else()
+        message(FATAL_ERROR "asckit requires CANN. Set -DCANN_ROOT=... or ASCEND_HOME_PATH env.")
+    endif()
+endif()
+
+add_library(asckit::asckit STATIC IMPORTED)
+set_target_properties(asckit::asckit PROPERTIES
+    IMPORTED_LOCATION          "${ASCKIT_LIB_DIR}/libasckit.a"
+    INTERFACE_INCLUDE_DIRECTORIES "${ASCKIT_INCLUDE_DIR};${CANN_ROOT}/include;${CANN_ROOT}/opp/vendors/customize/op_api/include"
+    INTERFACE_LINK_DIRECTORIES "${ASCKIT_LIB_DIR};${CANN_ROOT}/lib64;${CANN_ROOT}/opp/vendors/customize/op_api/lib"
+    INTERFACE_LINK_LIBRARIES   "ascendcl;cust_opapi;nnopbase"
+)
