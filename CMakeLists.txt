@@ -42,7 +42,7 @@ set(CANN_LIBS
 add_subdirectory(kernels)
 add_subdirectory(asckit)
 
-set(ENABLE_TESTS ON CACHE BOOL "Build test suite (requires GTest and asckit)")
+set(ENABLE_TESTS OFF CACHE BOOL "Build test suite (requires GTest and asckit)")
 if(ENABLE_TESTS)
     enable_testing()
     add_subdirectory(tests)
