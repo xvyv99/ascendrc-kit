@@ -47,6 +47,49 @@ asckit_add_kernel(
         asckit_k_copy_bytes
 )
 
+asckit_add_kernel(
+    NAME gemm_f16
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gemm/gemm_f16.cpp"
+    ENTRIES
+        asckit_k_gemm_f16_f32
+        asckit_k_gemm_f16_f16
+        asckit_k_gemm_f16_f32_fast128
+        asckit_k_gemm_f16_f16_fast128
+        asckit_k_gemm_bf16_f32
+        asckit_k_gemm_bf16_bf16
+)
+
+asckit_add_kernel(
+    NAME gemm_f16_f32_mixed
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gemm/gemm_f16_f32_mixed.cpp"
+    ENTRIES
+        asckit_k_gemm_f16_f32_mixed
+)
+
+asckit_add_kernel(
+    NAME gemv_f16
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gemm/gemv_f16.cpp"
+    ENTRIES
+        asckit_k_gemv_f16_f32
+)
+
+asckit_add_kernel(
+    NAME gemm_i8
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gemm/gemm_i8.cpp"
+    ENTRIES
+        asckit_k_gemm_i8_i32
+        asckit_k_gemm_i8_f32
+        asckit_k_gemm_i8_f16_deq
+)
+
+asckit_add_kernel(
+    NAME gemm_q8
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gemm/gemm_q8.cpp"
+    ENTRIES
+        asckit_k_gemv_q8_0_planar
+        asckit_k_gemm_q8_0_planar
+)
+
 asckit_finalize_kernels(
     OUT_SOURCES ASCKIT_KERNEL_EMBED_SOURCES
     TARGET_NAME asckit_kernels
@@ -61,6 +104,8 @@ set(ASCKIT_HOST_SOURCES
     src/runtime/memory.cpp
     src/runtime/workspace.cpp
     src/ops/cast_copy.cpp
+    src/ops/pack_quant.cpp
+    src/ops/gemm.cpp
     ${ASCKIT_KERNEL_EMBED_SOURCES}
 )
 
