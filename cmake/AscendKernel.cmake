@@ -14,13 +14,18 @@ set_property(GLOBAL PROPERTY ASCKIT_KERNEL_EMBED_SRCS "")
 set_property(GLOBAL PROPERTY ASCKIT_KERNEL_MANIFEST "")
 
 function(asckit_add_kernel)
-    cmake_parse_arguments(ARG "" "NAME;SOURCE" "ENTRIES;DEPENDS" ${ARGN})
+    cmake_parse_arguments(ARG "NO_AUTO_SYNC" "NAME;SOURCE" "ENTRIES;DEPENDS" ${ARGN})
     if(NOT ARG_NAME OR NOT ARG_SOURCE OR NOT ARG_ENTRIES)
         message(FATAL_ERROR "asckit_add_kernel requires NAME, SOURCE, and ENTRIES.")
     endif()
 
     set(_obj "${ASCKIT_KERNEL_OUT_DIR}/${ARG_NAME}.o")
     set(_embed_cpp "${ASCKIT_EMBED_OUT_DIR}/${ARG_NAME}.embed.cpp")
+
+    set(_flags ${ASCKIT_BISHENG_FLAGS})
+    if(ARG_NO_AUTO_SYNC)
+        list(REMOVE_ITEM _flags "--cce-auto-sync")
+    endif()
 
     file(GLOB _common_headers CONFIGURE_DEPENDS
         "${CMAKE_SOURCE_DIR}/kernels/include/*.h"
@@ -30,7 +35,7 @@ function(asckit_add_kernel)
     add_custom_command(
         OUTPUT "${_obj}"
         COMMAND "${ASCKIT_BISHENG_EXECUTABLE}"
-                ${ASCKIT_BISHENG_FLAGS}
+                ${_flags}
                 "${ARG_SOURCE}"
                 ${ASCKIT_BISHENG_INCLUDE_FLAGS}
                 -o "${_obj}"
