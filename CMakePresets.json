@@ -1,0 +1,61 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 20,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "dev",
+      "displayName": "Dev (Ninja, static+shared, tests, bench, hotload)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/dev",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_COMPILER_LAUNCHER": "ccache",
+        "CMAKE_CXX_COMPILER_LAUNCHER": "ccache",
+        "ASCKIT_BUILD_STATIC": "ON",
+        "ASCKIT_BUILD_SHARED": "ON",
+        "ASCKIT_HOTLOAD_KERNELS": "ON",
+        "ASCKIT_ENABLE_TESTS": "ON",
+        "ASCKIT_ENABLE_BENCH": "ON",
+        "ASCKIT_ENABLE_EXAMPLES": "ON"
+      }
+    },
+    {
+      "name": "release",
+      "displayName": "Release (Ninja, static+shared, embedded kernels only)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "ASCKIT_BUILD_STATIC": "ON",
+        "ASCKIT_BUILD_SHARED": "ON",
+        "ASCKIT_HOTLOAD_KERNELS": "OFF",
+        "ASCKIT_ENABLE_TESTS": "OFF",
+        "ASCKIT_ENABLE_BENCH": "OFF",
+        "ASCKIT_ENABLE_EXAMPLES": "OFF"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "dev",
+      "configurePreset": "dev"
+    },
+    {
+      "name": "release",
+      "configurePreset": "release"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "dev",
+      "configurePreset": "dev",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

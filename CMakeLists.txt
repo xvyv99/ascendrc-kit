@@ -1,0 +1,203 @@
+cmake_minimum_required(VERSION 3.20)
+project(ascendrc-kit VERSION 0.2.0 LANGUAGES C CXX)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Keep exported symbol tables minimal (public C API marked with ASCKIT_API).
+set(CMAKE_C_VISIBILITY_PRESET hidden)
+set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+option(ASCKIT_BUILD_STATIC      "Build static library libasckit.a"               ON)
+option(ASCKIT_BUILD_SHARED      "Build shared library libasckit.so"              ON)
+option(ASCKIT_DEFAULT_SHARED    "Alias asckit::asckit to shared library"         ON)
+option(ASCKIT_HOTLOAD_KERNELS   "Allow ASCKIT_KERNEL_DIR .o override at runtime" OFF)
+option(ASCKIT_ENABLE_TESTS      "Build GTest unit tests"                         OFF)
+option(ASCKIT_ENABLE_BENCH      "Build micro-benchmarks"                         OFF)
+option(ASCKIT_ENABLE_EXAMPLES   "Build examples"                                 OFF)
+
+if(NOT ASCKIT_BUILD_STATIC AND NOT ASCKIT_BUILD_SHARED)
+    message(FATAL_ERROR "At least one of ASCKIT_BUILD_STATIC or ASCKIT_BUILD_SHARED must be ON.")
+endif()
+
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+include(Ascend310B)
+include(AscendKernel)
+
+# ---------------------------------------------------------------------------
+# Device kernels (dav-m300, compiled directly via bisheng -x cce)
+# ---------------------------------------------------------------------------
+asckit_add_kernel(
+    NAME cast_copy
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/common/cast_copy.cpp"
+    ENTRIES
+        asckit_k_cast_f32_to_f16
+        asckit_k_cast_f16_to_f32
+        asckit_k_cast_f32_to_bf16
+        asckit_k_cast_bf16_to_f32
+        asckit_k_cast_i32_to_f32
+        asckit_k_cast_f32_to_i32
+        asckit_k_cast_f16_to_i8
+        asckit_k_cast_i8_to_f16
+        asckit_k_copy_bytes
+)
+
+asckit_finalize_kernels(
+    OUT_SOURCES ASCKIT_KERNEL_EMBED_SOURCES
+    TARGET_NAME asckit_kernels
+)
+
+# ---------------------------------------------------------------------------
+# Host library (shared OBJECT target -> static and/or shared outputs)
+# ---------------------------------------------------------------------------
+set(ASCKIT_HOST_SOURCES
+    src/runtime/context.cpp
+    src/runtime/kernel_loader.cpp
+    src/runtime/memory.cpp
+    src/runtime/workspace.cpp
+    src/ops/cast_copy.cpp
+    ${ASCKIT_KERNEL_EMBED_SOURCES}
+)
+
+add_library(asckit_objects OBJECT ${ASCKIT_HOST_SOURCES})
+add_dependencies(asckit_objects asckit_kernels)
+
+target_compile_definitions(asckit_objects
+    PRIVATE
+        $<$<BOOL:${ASCKIT_HOTLOAD_KERNELS}>:ASCKIT_HOTLOAD_KERNELS=1>
+)
+
+target_compile_options(asckit_objects
+    PRIVATE
+        -Wall -Wextra -Wpedantic
+        -Wno-unused-parameter
+)
+
+target_include_directories(asckit_objects
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    SYSTEM PUBLIC
+        $<BUILD_INTERFACE:${ASCKIT_CANN_INCLUDE_DIR}>
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/kernels/include
+    SYSTEM PRIVATE
+        ${ASCKIT_CANN_RUNTIME_INCLUDE_DIRS}
+)
+
+set(ASCKIT_EXPORT_TARGETS "")
+
+if(ASCKIT_BUILD_STATIC)
+    add_library(asckit_static STATIC $<TARGET_OBJECTS:asckit_objects>)
+    add_library(asckit::static ALIAS asckit_static)
+    set_target_properties(asckit_static PROPERTIES
+        OUTPUT_NAME asckit
+        EXPORT_NAME static
+    )
+    target_include_directories(asckit_static
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:include>
+            ${ASCKIT_CANN_INCLUDE_DIR}
+    )
+    target_link_directories(asckit_static PUBLIC ${ASCKIT_CANN_LIB_DIR})
+    target_link_libraries(asckit_static PUBLIC ascendcl runtime)
+    list(APPEND ASCKIT_EXPORT_TARGETS asckit_static)
+endif()
+
+if(ASCKIT_BUILD_SHARED)
+    add_library(asckit_shared SHARED $<TARGET_OBJECTS:asckit_objects>)
+    add_library(asckit::shared ALIAS asckit_shared)
+    set_target_properties(asckit_shared PROPERTIES
+        OUTPUT_NAME asckit
+        EXPORT_NAME shared
+        VERSION ${PROJECT_VERSION}
+        SOVERSION ${PROJECT_VERSION_MAJOR}
+        BUILD_RPATH "${ASCKIT_CANN_LIB_DIR}"
+        INSTALL_RPATH "${ASCKIT_CANN_LIB_DIR}"
+    )
+    target_include_directories(asckit_shared
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:include>
+            ${ASCKIT_CANN_INCLUDE_DIR}
+    )
+    target_link_directories(asckit_shared
+        PUBLIC  ${ASCKIT_CANN_LIB_DIR}
+        PRIVATE ${ASCKIT_CANN_LIB_DIR}
+    )
+    target_link_libraries(asckit_shared
+        PUBLIC  ascendcl
+        PRIVATE runtime
+    )
+    list(APPEND ASCKIT_EXPORT_TARGETS asckit_shared)
+endif()
+
+if(ASCKIT_BUILD_SHARED AND ASCKIT_DEFAULT_SHARED)
+    add_library(asckit::asckit ALIAS asckit_shared)
+elseif(ASCKIT_BUILD_STATIC)
+    add_library(asckit::asckit ALIAS asckit_static)
+else()
+    add_library(asckit::asckit ALIAS asckit_shared)
+endif()
+
+# ---------------------------------------------------------------------------
+# Install & CMake package export
+# ---------------------------------------------------------------------------
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+
+install(TARGETS ${ASCKIT_EXPORT_TARGETS}
+    EXPORT asckitTargets
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)
+
+install(DIRECTORY include/asckit
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+)
+
+install(EXPORT asckitTargets
+    NAMESPACE asckit::
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/asckit
+)
+
+configure_package_config_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/asckitConfig.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}/asckitConfig.cmake
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/asckit
+)
+
+write_basic_package_version_file(
+    ${CMAKE_CURRENT_BINARY_DIR}/asckitConfigVersion.cmake
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion
+)
+
+install(FILES
+    ${CMAKE_CURRENT_BINARY_DIR}/asckitConfig.cmake
+    ${CMAKE_CURRENT_BINARY_DIR}/asckitConfigVersion.cmake
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/asckit
+)
+
+# ---------------------------------------------------------------------------
+# Tests / Benchmarks / Examples
+# ---------------------------------------------------------------------------
+if(ASCKIT_ENABLE_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()
+
+if(ASCKIT_ENABLE_BENCH)
+    add_subdirectory(bench)
+endif()
+
+if(ASCKIT_ENABLE_EXAMPLES)
+    add_subdirectory(examples)
+endif()
