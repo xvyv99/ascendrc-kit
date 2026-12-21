@@ -49,6 +49,7 @@ asckit_add_kernel(
 
 asckit_add_kernel(
     NAME gemm_f16
+    NO_AUTO_SYNC
     SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gemm/gemm_f16.cpp"
     ENTRIES
         asckit_k_gemm_f16_f32
@@ -68,6 +69,7 @@ asckit_add_kernel(
 
 asckit_add_kernel(
     NAME gemv_f16
+    NO_AUTO_SYNC
     SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gemm/gemv_f16.cpp"
     ENTRIES
         asckit_k_gemv_f16_f32
@@ -75,18 +77,27 @@ asckit_add_kernel(
 
 asckit_add_kernel(
     NAME gemm_i8
+    NO_AUTO_SYNC
     SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gemm/gemm_i8.cpp"
     ENTRIES
         asckit_k_gemm_i8_i32
+        asckit_k_gemm_i8_i32_fast128
         asckit_k_gemm_i8_f32
         asckit_k_gemm_i8_f16_deq
+)
+
+asckit_add_kernel(
+    NAME gemv_q8
+    NO_AUTO_SYNC
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gemm/gemv_q8.cpp"
+    ENTRIES
+        asckit_k_gemv_q8_0_planar
 )
 
 asckit_add_kernel(
     NAME gemm_q8
     SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gemm/gemm_q8.cpp"
     ENTRIES
-        asckit_k_gemv_q8_0_planar
         asckit_k_gemm_q8_0_planar
 )
 

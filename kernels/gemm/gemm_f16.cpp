@@ -270,19 +270,17 @@ __aicore__ inline void gemm_16bit_generic(const asckit_gemm_params_t& p) {
     }
 }
 
-// Fast double-buffered 128x128x64 path when M % 128 == 0, N % 128 == 0, K % 64 == 0,
-// alpha == 1, beta == 0, transA == 0.
+// Peak-oriented 128x128x64 path with L1-resident A slab + double-buffered L1 B slab
+// (when K <= 1024, TRANS_B=true) + manual SetFlag/WaitFlag ping-pong across
+// MTE2, MTE1, Cube, and Fixpipe (double-buffered L0A/L0B/L0C).
+// Requires M % 128 == 0, N % 128 == 0, K % 64 == 0, alpha == 1, beta == 0, transA == 0.
 template <typename InT, typename OutT, bool TRANS_B, QuantMode_t QMODE>
 __aicore__ inline void gemm_16bit_fast128(const asckit_gemm_params_t& p) {
-    constexpr int BM = 128, BN = 128, BK = 64, BUF = 2;
+    constexpr int BM = 128, BN = 128, BK = 64;
+    constexpr uint16_t mB = BM / 16;   // 8
+    constexpr uint16_t nB = BN / 16;   // 8
+    constexpr uint16_t kB = BK / 16;   // 4
     const uint32_t M = p.M, N = p.N, K = p.K;
-
-    AscendC::TPipe pipe;
-    AscendC::TQue<AscendC::QuePosition::A1, BUF> qA1;
-    AscendC::TQue<AscendC::QuePosition::B1, BUF> qB1;
-    AscendC::TQue<AscendC::QuePosition::A2, BUF> qA2;
-    AscendC::TQue<AscendC::QuePosition::B2, BUF> qB2;
-    AscendC::TQue<AscendC::QuePosition::CO1, 1>  qCO1;
 
     AscendC::GlobalTensor<InT>  gA, gB;
     AscendC::GlobalTensor<OutT> gC;
@@ -290,15 +288,158 @@ __aicore__ inline void gemm_16bit_fast128(const asckit_gemm_params_t& p) {
     gB.SetGlobalBuffer(reinterpret_cast<__gm__ InT*>(static_cast<uintptr_t>(p.B)), static_cast<uint64_t>(K) * N);
     gC.SetGlobalBuffer(reinterpret_cast<__gm__ OutT*>(static_cast<uintptr_t>(p.C)), static_cast<uint64_t>(M) * N);
 
+    AscendC::TPipe pipe;
+
+    // L1-resident slab fast path for TRANS_B && K <= 1024:
+    //   A_slab = 128 * 1024 * 2B = 256 KB
+    //   B_slab[2] = 2 * 128 * 1024 * 2B = 512 KB  (total L1 = 768 KB <= 1 MB)
+    //   L0A[2] = 32 KB, L0B[2] = 32 KB, L0C[2] = 128 KB.
+    if constexpr (TRANS_B) {
+        if (K <= 1024) {
+            constexpr uint32_t kMaxSlabK = 1024;
+            AscendC::TBuf<AscendC::TPosition::A1>  bufA1;
+            AscendC::TBuf<AscendC::TPosition::B1>  bufB1;
+            AscendC::TBuf<AscendC::TPosition::A2>  bufA2;
+            AscendC::TBuf<AscendC::TPosition::B2>  bufB2;
+            AscendC::TBuf<AscendC::TPosition::CO1> bufC;
+
+            pipe.InitBuffer(bufA1, BM * kMaxSlabK * sizeof(InT));
+            pipe.InitBuffer(bufB1, 2 * BN * kMaxSlabK * sizeof(InT));
+            pipe.InitBuffer(bufA2, 4 * BM * BK * sizeof(InT));
+            pipe.InitBuffer(bufB2, 4 * BK * BN * sizeof(InT));
+            pipe.InitBuffer(bufC,  2 * BM * BN * sizeof(float));
+
+            auto a1   = bufA1.Get<InT>();
+            auto b1_all = bufB1.Get<InT>();
+            auto a2_all = bufA2.Get<InT>();
+            auto b2_all = bufB2.Get<InT>();
+            auto c_all  = bufC.Get<float>();
+
+            auto b1_0 = b1_all[0];
+            auto b1_1 = b1_all[BN * kMaxSlabK];
+            auto a2_0 = a2_all[0];
+            auto a2_1 = a2_all[2 * BM * BK];
+            auto b2_0 = b2_all[0];
+            auto b2_1 = b2_all[2 * BK * BN];
+            auto c_0  = c_all[0];
+            auto c_1  = c_all[BM * BN];
+
+            const uint32_t mTiles = M / BM;
+            const uint32_t nTiles = N / BN;
+            const uint32_t kTiles = K / BK;
+
+            // Pre-open ping-pong flags for MTE2<->MTE1 (B slabs) and FIX<->M (L0C).
+            AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
+            AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID1);
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID0);
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID1);
+
+            uint32_t global_c_step = 0;
+
+            for (uint32_t mt = 0; mt < mTiles; ++mt) {
+                const uint32_t m0 = mt * BM;
+                // Load entire A[m0:m0+128, 0:K] once per M tile (reused across all nTiles).
+                AscendC::Nd2NzParams ndA(1, BM, K, 0, K, BM, 1, 0);
+                AscendC::DataCopy(a1, gA[static_cast<uint64_t>(m0) * K], ndA);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID2);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID2);
+
+                // Prologue: prefetch first B tile in zig-zag order into L1 slot 0.
+                const uint32_t nt0 = (mt & 1u) ? (nTiles - 1u) : 0u;
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID0);
+                AscendC::Nd2NzParams ndB0(1, BN, K, 0, K, BN, 1, 0);
+                AscendC::DataCopy(b1_0, gB[static_cast<uint64_t>(nt0 * BN) * K], ndB0);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
+
+                for (uint32_t ni = 0; ni < nTiles; ++ni) {
+                    const uint32_t nt   = (mt & 1u) ? (nTiles - 1u - ni) : ni;
+                    const uint32_t n0   = nt * BN;
+                    const uint32_t bbuf = ni & 1u;
+                    const event_t  bev  = bbuf ? EVENT_ID1 : EVENT_ID0;
+
+                    if (ni + 1 < nTiles) {
+                        const uint32_t nnt = (mt & 1u) ? (nTiles - 1u - (ni + 1u)) : (ni + 1u);
+                        const uint32_t nb  = (ni + 1u) & 1u;
+                        const event_t  nev = nb ? EVENT_ID1 : EVENT_ID0;
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(nev);
+                        AscendC::Nd2NzParams ndBn(1, BN, K, 0, K, BN, 1, 0);
+                        AscendC::DataCopy(nb ? b1_1 : b1_0,
+                                          gB[static_cast<uint64_t>(nnt * BN) * K], ndBn);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(nev);
+                    }
+
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(bev);
+                    auto b1 = bbuf ? b1_1 : b1_0;
+
+                    const uint32_t cbuf = global_c_step & 1u;
+                    const event_t  cev  = cbuf ? EVENT_ID1 : EVENT_ID0;
+                    auto lC = cbuf ? c_1 : c_0;
+
+                    AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(cev);
+
+                    for (uint32_t kt = 0; kt < kTiles; ++kt) {
+                        const uint32_t kb0 = kt * kB;
+                        for (uint16_t mi = 0; mi < mB; ++mi) {
+                            AscendC::LoadData2DParams pA(mi, kB, mB, 0, 0, false, 0);
+                            AscendC::LoadData(a2_0[mi * kB * 256], a1[kb0 * BM * 16], pA);
+                        }
+                        AscendC::LoadData2DParams pB(0, kB * nB, 1, 0, 0, false, 0);
+                        AscendC::LoadData(b2_0, b1[kb0 * BN * 16], pB);
+                        AscendC::PipeBarrier<PIPE_ALL>();
+                        AscendC::MmadParams mp;
+                        mp.m = BM;
+                        mp.n = BN;
+                        mp.k = BK;
+                        mp.cmatrixInitVal = (kt == 0);
+                        AscendC::Mmad(lC, a2_0, b2_0, mp);
+                        AscendC::PipeBarrier<PIPE_ALL>();
+                    }
+
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(bev);
+                    AscendC::SetFlag<AscendC::HardEvent::M_FIX>(cev);
+                    AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(cev);
+
+                    AscendC::FixpipeParams<float> fp;
+                    fp.cburstNum = nB;
+                    fp.burstLen  = BM * 2;
+                    fp.srcStride = 0;
+                    fp.dstStride = N;
+                    fp.nz2ndParams.nz2ndEn       = true;
+                    fp.nz2ndParams.originalNSize = BN;
+                    fp.nz2ndParams.ndNum         = 1;
+                    fp.quantParams.quantPre      = QMODE;
+                    AscendC::Fixpipe(gC[static_cast<uint64_t>(m0) * N + n0], lC, fp);
+                    AscendC::SetFlag<AscendC::HardEvent::FIX_M>(cev);
+                    ++global_c_step;
+                }
+                // Wait for last B slab DMA? Already consumed! Wait MTE1->MTE2 before next mTile.
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID1);
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID0);
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID1);
+            }
+
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID1);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID1);
+            return;
+        }
+    }
+
+    // Fallback aligned 128x128x64 double-buffered path (non-transB or K > 1024).
+    constexpr int BUF = 2;
+    AscendC::TQue<AscendC::QuePosition::A1, BUF> qA1;
+    AscendC::TQue<AscendC::QuePosition::B1, BUF> qB1;
+    AscendC::TQue<AscendC::QuePosition::A2, BUF> qA2;
+    AscendC::TQue<AscendC::QuePosition::B2, BUF> qB2;
+    AscendC::TQue<AscendC::QuePosition::CO1, 2>  qCO1;
+
     pipe.InitBuffer(qA1,  BUF, BM * BK * sizeof(InT));
     pipe.InitBuffer(qB1,  BUF, BK * BN * sizeof(InT));
     pipe.InitBuffer(qA2,  BUF, BM * BK * sizeof(InT));
     pipe.InitBuffer(qB2,  BUF, BK * BN * sizeof(InT));
-    pipe.InitBuffer(qCO1, 1,   BM * BN * sizeof(float));
-
-    const uint16_t mB = BM / 16;
-    const uint16_t nB = BN / 16;
-    const uint16_t kB = BK / 16;
+    pipe.InitBuffer(qCO1, 2,   BM * BN * sizeof(float));
 
     for (uint32_t m0 = 0; m0 < M; m0 += BM) {
         for (uint32_t n0 = 0; n0 < N; n0 += BN) {

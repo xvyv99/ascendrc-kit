@@ -223,7 +223,12 @@ ASCKIT_API asckit_status_t asckit_gemm_i8(asckit_ctx_t  ctx,
         return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_gemm_i8: invalid argument");
     }
     const char* entry = nullptr;
-    if (out_dtype == ACL_INT32)        entry = "asckit_k_gemm_i8_i32";
+    if (out_dtype == ACL_INT32) {
+        const bool fast128 = (transA == ASCKIT_NO_TRANS) && (transB == ASCKIT_TRANS) &&
+                             ((M % 128) == 0) && ((N % 128) == 0) &&
+                             ((K % 256) == 0) && (K <= 2048);
+        entry = fast128 ? "asckit_k_gemm_i8_i32_fast128" : "asckit_k_gemm_i8_i32";
+    }
     else if (out_dtype == ACL_FLOAT)   entry = "asckit_k_gemm_i8_f32";
     else if (out_dtype == ACL_FLOAT16) entry = "asckit_k_gemm_i8_f16_deq";
     else {
@@ -259,10 +264,11 @@ ASCKIT_API asckit_status_t asckit_gemm_q8_0_planar(asckit_ctx_t      ctx,
     asckit_status_t st = ctx->ensure_device();
     if (st != ASCKIT_OK) return st;
 
-    const char* entry = (M <= 4) ? "asckit_k_gemv_q8_0_planar" : "asckit_k_gemm_q8_0_planar";
+    const char* bundle = (M <= 4) ? "gemv_q8" : "gemm_q8";
+    const char* entry  = (M <= 4) ? "asckit_k_gemv_q8_0_planar" : "asckit_k_gemm_q8_0_planar";
     void* stub = nullptr;
     std::string err;
-    st = ctx->loader.get_entry("gemm_q8", entry, &stub, &err);
+    st = ctx->loader.get_entry(bundle, entry, &stub, &err);
     if (st != ASCKIT_OK) return ctx->fail(st, err);
 
     asckit_q8_gemm_params_t params{};

@@ -228,7 +228,8 @@ TEST_F(AsckitFixture, GemmI8AllModesAndTransposes) {
                             GemmCase{64, 64, 64, true,  false, 1.0f, 0.0f, "i8_64_TN"},
                             GemmCase{64, 64, 64, true,  true,  1.0f, 0.0f, "i8_64_TT"},
                             GemmCase{17, 23, 47, false, true,  1.0f, 0.0f, "i8_odd_NT"},
-                            GemmCase{1,  1,  64, false, true,  1.0f, 0.0f, "i8_1x1x64"} }) {
+                            GemmCase{1,  1,  64, false, true,  1.0f, 0.0f, "i8_1x1x64"},
+                            GemmCase{128, 128, 256, false, true, 1.0f, 0.0f, "i8_fast128_NT"} }) {
         const size_t sA = static_cast<size_t>(tc.M * tc.K);
         const size_t sB = static_cast<size_t>(tc.K * tc.N);
         const size_t sC = static_cast<size_t>(tc.M * tc.N);
@@ -303,6 +304,7 @@ TEST_F(AsckitFixture, PackAndGemmQ8_0PlanarDecodeAndPrefill) {
     // Tests both M<=4 decode GEMV and M>4 prefill fused dequant+Cube GEMM,
     // plus ggml block_q8_0 (34B AOS) -> planar SOA packer.
     for (const auto& tc : { GemmCase{1,  128, 128,  false, true, 1.0f, 0.0f, "q8_dec_1x128x128"},
+                            GemmCase{1,  128, 1024, false, true, 1.0f, 0.0f, "q8_dec_1x128x1024"},
                             GemmCase{3,  53,  96,   false, true, 1.0f, 0.0f, "q8_dec_odd"},
                             GemmCase{1,  17,  4160, false, true, 1.0f, 0.0f, "q8_dec_chunked"},
                             GemmCase{16, 64,  64,   false, true, 1.0f, 0.0f, "q8_pre_16x64x64"},
