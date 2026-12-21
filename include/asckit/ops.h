@@ -158,6 +158,215 @@ ASCKIT_API asckit_status_t asckit_gemv_f16_f32(asckit_ctx_t      ctx,
                                                const aclFloat16* B_nk_f16,
                                                float*            C_f32);
 
+/* -- Phase 3: Elementwise & Activations ------------------------------------ */
+
+typedef enum asckit_ewise_op {
+    ASCKIT_EWISE_ADD = 0,
+    ASCKIT_EWISE_SUB = 1,
+    ASCKIT_EWISE_MUL = 2,
+    ASCKIT_EWISE_DIV = 3,
+} asckit_ewise_op_t;
+
+typedef enum asckit_unary_op {
+    ASCKIT_UNARY_SQR     = 0,
+    ASCKIT_UNARY_SQRT    = 1,
+    ASCKIT_UNARY_SILU    = 2,
+    ASCKIT_UNARY_GELU    = 3,
+    ASCKIT_UNARY_RELU    = 4,
+    ASCKIT_UNARY_SIGMOID = 5,
+    ASCKIT_UNARY_TANH    = 6,
+    ASCKIT_UNARY_EXP     = 7,
+    ASCKIT_UNARY_LOG     = 8,
+    ASCKIT_UNARY_NEG     = 9,
+    ASCKIT_UNARY_ABS     = 10,
+} asckit_unary_op_t;
+
+typedef enum asckit_glu_op {
+    ASCKIT_GLU_SWIGLU = 0,
+    ASCKIT_GLU_GEGLU  = 1,
+    ASCKIT_GLU_REGLU  = 2,
+} asckit_glu_op_t;
+
+/* Binary elementwise op on contiguous [rows, cols] tensor `a` and `b`.
+ * Supports b_mode:
+ *   - b_rows == rows && b_cols == cols : elementwise
+ *   - b_rows == 1    && b_cols == cols : row broadcast (b repeated per row)
+ *   - b_rows == 1    && b_cols == 1    : scalar broadcast
+ * Supports ACL_FLOAT and ACL_FLOAT16.
+ */
+ASCKIT_API asckit_status_t asckit_ewise_binary(asckit_ctx_t      ctx,
+                                               asckit_ewise_op_t op,
+                                               aclDataType       dtype,
+                                               const void*       a,
+                                               const void*       b,
+                                               void*             dst,
+                                               int64_t           rows,
+                                               int64_t           cols,
+                                               int64_t           b_rows,
+                                               int64_t           b_cols);
+
+/* dst[i] = src[i] * scale + bias (FP32). */
+ASCKIT_API asckit_status_t asckit_scale_f32(asckit_ctx_t ctx,
+                                            const float* src,
+                                            float*       dst,
+                                            int64_t      n,
+                                            float        scale,
+                                            float        bias);
+
+/* dst[i] = clamp(src[i], lo, hi) (FP32). */
+ASCKIT_API asckit_status_t asckit_clamp_f32(asckit_ctx_t ctx,
+                                            const float* src,
+                                            float*       dst,
+                                            int64_t      n,
+                                            float        lo,
+                                            float        hi);
+
+/* Unary math & activation ops on contiguous array (ACL_FLOAT or ACL_FLOAT16). */
+ASCKIT_API asckit_status_t asckit_unary_math(asckit_ctx_t      ctx,
+                                             asckit_unary_op_t op,
+                                             aclDataType       dtype,
+                                             const void*       src,
+                                             void*             dst,
+                                             int64_t           n);
+
+/* Gated linear activation: dst = act(gate) * up (ACL_FLOAT or ACL_FLOAT16). */
+ASCKIT_API asckit_status_t asckit_glu(asckit_ctx_t    ctx,
+                                      asckit_glu_op_t op,
+                                      aclDataType     dtype,
+                                      const void*     gate,
+                                      const void*     up,
+                                      void*           dst,
+                                      int64_t         n);
+
+/* -- Phase 3: Normalization ------------------------------------------------ */
+
+/* RMSNorm over last dimension `cols`:
+ *   dst[r, c] = x[r, c] * rsqrt(mean(x[r, :]^2) + eps) * (w ? w[c] : 1)
+ * Uses 1-step Newton-Raphson rsqrt for full FP32 accuracy on dav-m300.
+ */
+ASCKIT_API asckit_status_t asckit_rms_norm_f32(asckit_ctx_t ctx,
+                                               int64_t      rows,
+                                               int64_t      cols,
+                                               const float* x,
+                                               const float* w,
+                                               float*       dst,
+                                               float        eps);
+
+/* Fused residual add + RMSNorm:
+ *   out_sum[r, c]  = x[r, c] + residual[r, c]
+ *   out_norm[r, c] = rms_norm(out_sum)[r, c] * (w ? w[c] : 1)
+ */
+ASCKIT_API asckit_status_t asckit_add_rms_norm_f32(asckit_ctx_t ctx,
+                                                   int64_t      rows,
+                                                   int64_t      cols,
+                                                   const float* x,
+                                                   const float* residual,
+                                                   const float* w,
+                                                   float*       out_norm,
+                                                   float*       out_sum,
+                                                   float        eps);
+
+/* LayerNorm over last dimension `cols` (w and b optional). */
+ASCKIT_API asckit_status_t asckit_layer_norm_f32(asckit_ctx_t ctx,
+                                                 int64_t      rows,
+                                                 int64_t      cols,
+                                                 const float* x,
+                                                 const float* w,
+                                                 const float* b,
+                                                 float*       dst,
+                                                 float        eps);
+
+/* -- Phase 3: RoPE --------------------------------------------------------- */
+
+#define ASCKIT_ROPE_NORMAL 0
+#define ASCKIT_ROPE_NEOX   2
+
+/* Rotary Position Embedding on contiguous FP32 [ne0, ne1, ne2] tensor:
+ *   ne0: head_dim, ne1: n_heads, ne2: n_tokens (pos has length ne2, int32).
+ *   mode: ASCKIT_ROPE_NORMAL (0) or ASCKIT_ROPE_NEOX (2).
+ *   freq_factors: optional FP32[n_dims/2] (may be NULL).
+ */
+ASCKIT_API asckit_status_t asckit_rope_f32(asckit_ctx_t   ctx,
+                                           const float*   x,
+                                           const int32_t* pos,
+                                           const float*   freq_factors,
+                                           float*         dst,
+                                           int64_t        ne0,
+                                           int64_t        ne1,
+                                           int64_t        ne2,
+                                           int32_t        n_dims,
+                                           int32_t        mode,
+                                           int32_t        n_ctx_orig,
+                                           float          freq_base,
+                                           float          freq_scale,
+                                           float          ext_factor,
+                                           float          attn_factor,
+                                           float          beta_fast,
+                                           float          beta_slow);
+
+/* -- Phase 3: Softmax ------------------------------------------------------ */
+
+/* Numerically stable softmax over last dimension `cols` (FP32):
+ *   dst[r, c] = softmax(x[r, c] * scale + mask[r % mask_rows, c])
+ * mask may be NULL; if non-NULL, mask_dtype must be ACL_FLOAT or ACL_FLOAT16.
+ */
+ASCKIT_API asckit_status_t asckit_softmax_f32(asckit_ctx_t ctx,
+                                              int64_t      rows,
+                                              int64_t      cols,
+                                              const float* x,
+                                              const void*  mask,
+                                              aclDataType  mask_dtype,
+                                              int64_t      mask_rows,
+                                              float*       dst,
+                                              float        scale);
+
+/* -- Phase 3: Embedding, KV Cache & Strided Copy --------------------------- */
+
+/* Gather rows: dst[i, :] = src[idx[i], :] (dtype: ACL_FLOAT or ACL_FLOAT16,
+ * idx_dtype: ACL_INT32 or ACL_INT64).
+ */
+ASCKIT_API asckit_status_t asckit_get_rows(asckit_ctx_t ctx,
+                                           aclDataType  dtype,
+                                           const void*  src,
+                                           int64_t      src_rows,
+                                           int64_t      cols,
+                                           const void*  idx,
+                                           aclDataType  idx_dtype,
+                                           int64_t      n_idx,
+                                           void*        dst);
+
+/* Gather & dequantize planar Q8_0 rows -> FP32 dst[n_idx, cols]. */
+ASCKIT_API asckit_status_t asckit_get_rows_q8_0_planar(asckit_ctx_t      ctx,
+                                                       const int8_t*     src_qs,
+                                                       const aclFloat16* src_scales,
+                                                       int64_t           src_rows,
+                                                       int64_t           cols,
+                                                       const void*       idx,
+                                                       aclDataType       idx_dtype,
+                                                       int64_t           n_idx,
+                                                       float*            dst_f32);
+
+/* Scatter rows (KV cache update): dst[idx[i], :] = src[i, :].
+ * Supports ACL_FLOAT and ACL_FLOAT16, idx_dtype in {ACL_INT32, ACL_INT64}.
+ */
+ASCKIT_API asckit_status_t asckit_set_rows(asckit_ctx_t ctx,
+                                           aclDataType  dtype,
+                                           const void*  src,
+                                           const void*  idx,
+                                           aclDataType  idx_dtype,
+                                           int64_t      n_idx,
+                                           void*        dst,
+                                           int64_t      dst_rows,
+                                           int64_t      cols);
+
+/* Contiguous copy from arbitrary 4D strided tensor view -> packed ND dst.
+ * Supports ACL_FLOAT and ACL_FLOAT16 (element counts must match).
+ */
+ASCKIT_API asckit_status_t asckit_cont_4d(asckit_ctx_t           ctx,
+                                          const asckit_tensor_t* src,
+                                          void*                  dst,
+                                          aclDataType            dst_dtype);
+
 #ifdef __cplusplus
 }  /* extern "C" */
 #endif

@@ -6,6 +6,7 @@ add_executable(asckit_tests
     test_runtime.cpp
     test_cast_copy.cpp
     test_gemm.cpp
+    test_phase3.cpp
 )
 
 target_include_directories(asckit_tests

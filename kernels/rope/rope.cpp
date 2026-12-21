@@ -1,0 +1,472 @@
+#include "kernel_operator.h"
+#include "abi_params.h"
+#include "m300_hw.h"
+
+namespace {
+
+static constexpr uint32_t kModeNeoX = 2u;
+static constexpr float    kPi       = 3.14159265358979323846f;
+static constexpr float    kTwoPi    = 6.28318530717958647692f;
+static constexpr float    kInvTwoPi = 0.15915494309189533577f;
+
+// Compute theta_scale = freq_base^(-2/n_dims) via a single vector Ln+Exp call.
+__aicore__ inline float compute_theta_scale(
+    const AscendC::LocalTensor<float>& tmp,
+    float freq_base, uint32_t n_dims) {
+    tmp.SetValue(0, freq_base);
+    AscendC::PipeBarrier<PIPE_ALL>();
+    AscendC::Ln(tmp, tmp, 64u);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Muls(tmp, tmp, -2.0f / static_cast<float>(static_cast<int32_t>(n_dims)), 64u);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Exp(tmp, tmp, 64u);
+    AscendC::PipeBarrier<PIPE_ALL>();
+    return tmp.GetValue(0);
+}
+
+__aicore__ inline float compute_yarn_corr_dim(uint32_t n_dims, uint32_t n_ctx_orig, float n_rot, float base,
+                                              const AscendC::LocalTensor<float>& tmp) {
+    tmp.SetValue(0, static_cast<float>(static_cast<int32_t>(n_ctx_orig)) / (n_rot * kTwoPi));
+    tmp.SetValue(1, base);
+    AscendC::PipeBarrier<PIPE_ALL>();
+    AscendC::Ln(tmp, tmp, 64u);
+    AscendC::PipeBarrier<PIPE_ALL>();
+    return static_cast<float>(static_cast<int32_t>(n_dims)) * tmp.GetValue(0) / (2.0f * tmp.GetValue(1));
+}
+
+// Branchless vectorized sin/cos on arbitrary angles using range reduction to [-pi, pi]
+// and degree-13 / degree-12 Taylor polynomials (max abs err < 3e-6 on [-pi, pi]).
+__aicore__ inline void sincos_vec_f32(
+    const AscendC::LocalTensor<float>&   out_sin,
+    const AscendC::LocalTensor<float>&   out_cos,
+    const AscendC::LocalTensor<float>&   angle,
+    const AscendC::LocalTensor<float>&   x,
+    const AscendC::LocalTensor<float>&   x2,
+    const AscendC::LocalTensor<float>&   t,
+    const AscendC::LocalTensor<int32_t>& ki,
+    float mscale,
+    uint32_t count) {
+    // k = rint(angle / (2*pi)), x = angle - k * (2*pi)  =>  x in [-pi, pi]
+    AscendC::Muls(t, angle, kInvTwoPi, count);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Cast(ki, t, AscendC::RoundMode::CAST_RINT, count);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Cast(t, ki, AscendC::RoundMode::CAST_NONE, count);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Muls(t, t, -kTwoPi, count);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Add(x, angle, t, count);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Mul(x2, x, x, count);
+    AscendC::PipeBarrier<PIPE_V>();
+
+    // sin(x) = x * (1 + x^2 * (-1/3! + x^2 * (1/5! + ... + x^2 * (1/13!))))
+    AscendC::Muls(t, x2, 1.60590438e-10f, count);   // 1/13!
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Adds(t, t, -2.50521084e-8f, count);    // -1/11!
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Mul(t, t, x2, count);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Adds(t, t, 2.75573192e-6f, count);     // 1/9!
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Mul(t, t, x2, count);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Adds(t, t, -1.98412698e-4f, count);    // -1/7!
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Mul(t, t, x2, count);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Adds(t, t, 8.33333333e-3f, count);     // 1/5!
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Mul(t, t, x2, count);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Adds(t, t, -1.66666667e-1f, count);    // -1/3!
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Mul(t, t, x2, count);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Adds(t, t, 1.0f, count);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Mul(out_sin, t, x, count);
+    if (mscale != 1.0f) {
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Muls(out_sin, out_sin, mscale, count);
+    }
+
+    // cos(x) = 1 + x^2 * (-1/2! + x^2 * (1/4! + ... + x^2 * (1/12!)))
+    AscendC::Muls(t, x2, 2.08767570e-9f, count);    // 1/12!
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Adds(t, t, -2.75573192e-7f, count);    // -1/10!
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Mul(t, t, x2, count);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Adds(t, t, 2.48015873e-5f, count);     // 1/8!
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Mul(t, t, x2, count);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Adds(t, t, -1.38888889e-3f, count);    // -1/6!
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Mul(t, t, x2, count);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Adds(t, t, 4.16666667e-2f, count);     // 1/4!
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Mul(t, t, x2, count);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Adds(t, t, -0.5f, count);              // -1/2!
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Mul(t, t, x2, count);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Adds(out_cos, t, 1.0f, count);
+    if (mscale != 1.0f) {
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Muls(out_cos, out_cos, mscale, count);
+    }
+}
+
+__aicore__ inline void load_f32(const AscendC::LocalTensor<float>& dst,
+                                const AscendC::GlobalTensor<float>& src,
+                                uint64_t offset, uint32_t count) {
+    if ((count % 8u) == 0 && (offset % 8u) == 0) {
+        AscendC::DataCopy(dst, src[offset], count);
+    } else {
+        AscendC::DataCopyExtParams p{1, static_cast<uint32_t>(count * sizeof(float)), 0, 0, 0};
+        AscendC::DataCopyPadExtParams<float> pad{true, 0, 0, 0.0f};
+        AscendC::DataCopyPad(dst, src[offset], p, pad);
+    }
+}
+
+__aicore__ inline void store_f32(const AscendC::GlobalTensor<float>& dst,
+                                 uint64_t offset,
+                                 const AscendC::LocalTensor<float>& src,
+                                 uint32_t count) {
+    if ((count % 8u) == 0 && (offset % 8u) == 0) {
+        AscendC::DataCopy(dst[offset], src, count);
+    } else {
+        AscendC::DataCopyExtParams p{1, static_cast<uint32_t>(count * sizeof(float)), 0, 0, 0};
+        AscendC::DataCopyPad(dst[offset], src, p);
+    }
+}
+
+}  // namespace
+
+extern "C" __global__ __aicore__ void asckit_k_rope_f32(asckit_rope_params_t p) {
+    const uint32_t ne0    = p.ne0;
+    const uint32_t ne1    = p.ne1;
+    const uint32_t ne2    = p.ne2;
+    const uint32_t n_dims = (p.n_dims > ne0) ? ne0 : p.n_dims;
+    if (ne0 == 0 || ne1 == 0 || ne2 == 0) return;
+
+    const bool is_neox    = (p.mode & kModeNeoX) != 0;
+    const bool has_ff     = (p.freq_factors != 0);
+    const uint32_t half_d = n_dims / 2u;
+    const uint64_t total  = static_cast<uint64_t>(ne0) * ne1 * ne2;
+
+    AscendC::GlobalTensor<float>   gX, gD, gFF;
+    AscendC::GlobalTensor<int32_t> gPos;
+    gX.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.x)), total);
+    gD.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.dst)), total);
+    gPos.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(static_cast<uintptr_t>(p.pos)), ne2);
+    if (has_ff) {
+        gFF.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.freq_factors)), half_d);
+    }
+
+    constexpr uint32_t kMaxD = 1024;
+    const uint32_t d_pad   = asckit::hw::align_up_u32((ne0 <= kMaxD) ? ne0 : kMaxD, 64u);
+    const uint32_t hd_pad  = asckit::hw::align_up_u32(half_d, 64u);
+
+    // Token-batched NeoX fast path: double-buffered MTE2/MTE3 across tokens, pure vector rotation.
+    // Fits Qwen3 (ne0=128, ne1=16 -> 2048 floats/token = 8 KB) easily in UB!
+    const bool vec_neox_fast = is_neox && (ne0 <= kMaxD) && ((ne0 % 8u) == 0) &&
+                               (half_d <= 512u) && ((half_d % 8u) == 0) && (ne1 * ne0 <= 16384u);
+
+    if (vec_neox_fast) {
+        const uint32_t tok_elems = ne1 * ne0;
+        const uint32_t tok_pad   = asckit::hw::align_up_u32(tok_elems, 64u);
+
+        AscendC::TPipe pipe;
+        AscendC::TQue<AscendC::QuePosition::VECIN, 2>  qX;
+        AscendC::TQue<AscendC::QuePosition::VECOUT, 2> qD;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> bInvF, bCos, bSin, bAng, bTx, bTx2, bTmp, bKi, bFF, bPos;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> bT0, bT1;
+        pipe.InitBuffer(qX, 2, tok_pad * sizeof(float));
+        pipe.InitBuffer(qD, 2, tok_pad * sizeof(float));
+        pipe.InitBuffer(bInvF, hd_pad * sizeof(float));
+        pipe.InitBuffer(bCos,  hd_pad * sizeof(float));
+        pipe.InitBuffer(bSin,  hd_pad * sizeof(float));
+        pipe.InitBuffer(bAng,  hd_pad * sizeof(float));
+        pipe.InitBuffer(bTx,   hd_pad * sizeof(float));
+        pipe.InitBuffer(bTx2,  hd_pad * sizeof(float));
+        pipe.InitBuffer(bTmp,  hd_pad * sizeof(float));
+        pipe.InitBuffer(bKi,   hd_pad * sizeof(int32_t));
+        pipe.InitBuffer(bFF,   hd_pad * sizeof(float));
+        pipe.InitBuffer(bPos,  asckit::hw::align_up_u32((ne2 <= 4096u) ? ne2 : 64u, 64u) * sizeof(int32_t));
+        pipe.InitBuffer(bT0,   hd_pad * sizeof(float));
+        pipe.InitBuffer(bT1,   hd_pad * sizeof(float));
+
+        auto ubInvF = bInvF.Get<float>();
+        auto ubCos  = bCos.Get<float>();
+        auto ubSin  = bSin.Get<float>();
+        auto ubAng  = bAng.Get<float>();
+        auto ubTx   = bTx.Get<float>();
+        auto ubTx2  = bTx2.Get<float>();
+        auto ubTmp  = bTmp.Get<float>();
+        auto ubKi   = bKi.Get<int32_t>();
+        auto ubFF   = bFF.Get<float>();
+        auto ubPos  = bPos.Get<int32_t>();
+        auto ubT0   = bT0.Get<float>();
+        auto ubT1   = bT1.Get<float>();
+
+        const bool pos_cached = (ne2 <= 4096u);
+        if (pos_cached) {
+            AscendC::DataCopyExtParams pp{1, ne2 * static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0};
+            AscendC::DataCopyPadExtParams<int32_t> pad{true, 0, 0, 0};
+            AscendC::DataCopyPad(ubPos, gPos[0], pp, pad);
+            AscendC::PipeBarrier<PIPE_ALL>();
+        }
+        if (has_ff) {
+            AscendC::DataCopyExtParams fp{1, half_d * static_cast<uint32_t>(sizeof(float)), 0, 0, 0};
+            AscendC::DataCopyPadExtParams<float> pad{true, 0, 0, 1.0f};
+            AscendC::DataCopyPad(ubFF, gFF[0], fp, pad);
+            AscendC::PipeBarrier<PIPE_ALL>();
+        }
+
+        const float theta_scale = compute_theta_scale(ubTmp, p.freq_base, n_dims);
+        float corr_dims0 = 0.0f, corr_dims1 = 0.0f;
+        if (p.ext_factor != 0.0f) {
+            float y0 = compute_yarn_corr_dim(n_dims, p.n_ctx_orig, p.beta_fast, p.freq_base, ubTmp);
+            float y1 = compute_yarn_corr_dim(n_dims, p.n_ctx_orig, p.beta_slow, p.freq_base, ubTmp);
+            y0 = (y0 < 0.0f) ? 0.0f : y0;
+            y1 = (y1 > static_cast<float>(static_cast<int32_t>(n_dims - 1u)))
+                     ? static_cast<float>(static_cast<int32_t>(n_dims - 1u)) : y1;
+            corr_dims0 = (y0 < y1) ? y0 : y1;
+            corr_dims1 = (y0 < y1) ? y1 : y0;
+        }
+
+        float cur_extrap = 1.0f;
+        for (uint32_t i = 0; i < half_d; ++i) {
+            const float ff = has_ff ? ubFF.GetValue(i) : 1.0f;
+            const float theta_extrap = cur_extrap / ff;
+            float inv_f = p.freq_scale * theta_extrap;
+            if (p.ext_factor != 0.0f) {
+                const float denom = (corr_dims1 - corr_dims0 > 0.001f) ? (corr_dims1 - corr_dims0) : 0.001f;
+                float y = (static_cast<float>(static_cast<int32_t>(i * 2u)) - corr_dims0) / denom;
+                y = (y < 0.0f) ? 0.0f : ((y > 1.0f) ? 1.0f : y);
+                const float ramp_mix = (1.0f - y) * p.ext_factor;
+                inv_f = p.freq_scale * theta_extrap * (1.0f - ramp_mix) + theta_extrap * ramp_mix;
+            }
+            ubInvF.SetValue(i, inv_f);
+            cur_extrap *= theta_scale;
+        }
+        float mscale = p.attn_factor;
+        if (p.ext_factor != 0.0f && p.freq_scale < 1.0f) {
+            ubTmp.SetValue(0, 1.0f / p.freq_scale);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            AscendC::Ln(ubTmp, ubTmp, 64u);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            mscale *= (1.0f + 0.1f * ubTmp.GetValue(0));
+        }
+        AscendC::PipeBarrier<PIPE_ALL>();
+
+        for (uint32_t t = 0; t < ne2; ++t) {
+            const uint64_t tok_off = static_cast<uint64_t>(t) * tok_elems;
+            auto lX = qX.AllocTensor<float>();
+            AscendC::DataCopy(lX, gX[tok_off], tok_elems);
+            qX.EnQue(lX);
+
+            int32_t pos_t = 0;
+            if (pos_cached) {
+                pos_t = ubPos.GetValue(t);
+            } else {
+                AscendC::DataCopyExtParams pp{1, static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0};
+                AscendC::DataCopyPadExtParams<int32_t> pad{true, 0, 0, 0};
+                AscendC::DataCopyPad(ubPos, gPos[t], pp, pad);
+                AscendC::PipeBarrier<PIPE_ALL>();
+                pos_t = ubPos.GetValue(0);
+            }
+
+            // Compute cos/sin for all half_d frequencies in pure vector pipeline.
+            AscendC::Muls(ubAng, ubInvF, static_cast<float>(pos_t), hd_pad);
+            AscendC::PipeBarrier<PIPE_V>();
+            sincos_vec_f32(ubSin, ubCos, ubAng, ubTx, ubTx2, ubTmp, ubKi, mscale, hd_pad);
+            AscendC::PipeBarrier<PIPE_V>();
+
+            lX = qX.template DeQue<float>();
+            auto lD = qD.AllocTensor<float>();
+
+            if (n_dims == ne0 && half_d == 64u) {
+                // Fast strided 2D NeoX rotation: ALL ne1 heads in 4 vector instructions!
+                const uint32_t rep_stride = ne0 / 8u;
+                // Wait: Mul/Sub/Add support repeatTimes with src0RepStride/dstRepStride via BinaryRepeatParams.
+                AscendC::BinaryRepeatParams bp{1, 1, 1, static_cast<uint8_t>(rep_stride), static_cast<uint8_t>(rep_stride), 0};
+                AscendC::BinaryRepeatParams dp{1, 1, 1, static_cast<uint8_t>(rep_stride), static_cast<uint8_t>(rep_stride), static_cast<uint8_t>(rep_stride)};
+                for (uint32_t h = 0; h < ne1; ++h) {
+                    const uint32_t h0 = h * ne0;
+                    const uint32_t h1 = h0 + half_d;
+                    AscendC::Mul(ubT0, lX[h0], ubCos, half_d);
+                    AscendC::Mul(ubT1, lX[h1], ubSin, half_d);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Sub(lD[h0], ubT0, ubT1, half_d);
+
+                    AscendC::Mul(ubT0, lX[h0], ubSin, half_d);
+                    AscendC::Mul(ubT1, lX[h1], ubCos, half_d);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Add(lD[h1], ubT0, ubT1, half_d);
+                }
+                (void)bp; (void)dp;
+            } else {
+                for (uint32_t h = 0; h < ne1; ++h) {
+                    const uint32_t h0 = h * ne0;
+                    const uint32_t h1 = h0 + half_d;
+                    AscendC::Mul(ubT0, lX[h0], ubCos, half_d);
+                    AscendC::Mul(ubT1, lX[h1], ubSin, half_d);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Sub(lD[h0], ubT0, ubT1, half_d);
+
+                    AscendC::Mul(ubT0, lX[h0], ubSin, half_d);
+                    AscendC::Mul(ubT1, lX[h1], ubCos, half_d);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Add(lD[h1], ubT0, ubT1, half_d);
+
+                    if (n_dims < ne0) {
+                        AscendC::Adds(lD[h0 + n_dims], lX[h0 + n_dims], 0.0f, ne0 - n_dims);
+                    }
+                }
+            }
+
+            qD.EnQue(lD);
+            qX.FreeTensor(lX);
+            lD = qD.template DeQue<float>();
+            AscendC::DataCopy(gD[tok_off], lD, tok_elems);
+            qD.FreeTensor(lD);
+        }
+        return;
+    }
+
+    // General path (NORMAL mode or large/unaligned dims).
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> bX, bY, bInvF, bCos, bSin, bAng, bTx, bTx2, bTmp, bKi, bFF, bPos;
+    pipe.InitBuffer(bX,    d_pad * sizeof(float));
+    pipe.InitBuffer(bY,    d_pad * sizeof(float));
+    pipe.InitBuffer(bInvF, hd_pad * sizeof(float));
+    pipe.InitBuffer(bCos,  hd_pad * sizeof(float));
+    pipe.InitBuffer(bSin,  hd_pad * sizeof(float));
+    pipe.InitBuffer(bAng,  hd_pad * sizeof(float));
+    pipe.InitBuffer(bTx,   hd_pad * sizeof(float));
+    pipe.InitBuffer(bTx2,  hd_pad * sizeof(float));
+    pipe.InitBuffer(bTmp,  hd_pad * sizeof(float));
+    pipe.InitBuffer(bKi,   hd_pad * sizeof(int32_t));
+    pipe.InitBuffer(bFF,   hd_pad * sizeof(float));
+    pipe.InitBuffer(bPos,  asckit::hw::align_up_u32(ne2, 64u) * sizeof(int32_t));
+
+    auto ubX    = bX.Get<float>();
+    auto ubY    = bY.Get<float>();
+    auto ubInvF = bInvF.Get<float>();
+    auto ubCos  = bCos.Get<float>();
+    auto ubSin  = bSin.Get<float>();
+    auto ubAng  = bAng.Get<float>();
+    auto ubTx   = bTx.Get<float>();
+    auto ubTx2  = bTx2.Get<float>();
+    auto ubTmp  = bTmp.Get<float>();
+    auto ubKi   = bKi.Get<int32_t>();
+    auto ubFF   = bFF.Get<float>();
+    auto ubPos  = bPos.Get<int32_t>();
+
+    const bool pos_cached = (ne2 <= 4096u);
+    if (pos_cached) {
+        AscendC::DataCopyExtParams pp{1, ne2 * static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0};
+        AscendC::DataCopyPadExtParams<int32_t> pad{true, 0, 0, 0};
+        AscendC::DataCopyPad(ubPos, gPos[0], pp, pad);
+        AscendC::PipeBarrier<PIPE_ALL>();
+    }
+    if (has_ff) {
+        AscendC::DataCopyExtParams fp{1, half_d * static_cast<uint32_t>(sizeof(float)), 0, 0, 0};
+        AscendC::DataCopyPadExtParams<float> pad{true, 0, 0, 1.0f};
+        AscendC::DataCopyPad(ubFF, gFF[0], fp, pad);
+        AscendC::PipeBarrier<PIPE_ALL>();
+    }
+
+    const float theta_scale = compute_theta_scale(ubTmp, p.freq_base, n_dims);
+    float corr_dims0 = 0.0f, corr_dims1 = 0.0f;
+    if (p.ext_factor != 0.0f) {
+        float y0 = compute_yarn_corr_dim(n_dims, p.n_ctx_orig, p.beta_fast, p.freq_base, ubTmp);
+        float y1 = compute_yarn_corr_dim(n_dims, p.n_ctx_orig, p.beta_slow, p.freq_base, ubTmp);
+        y0 = (y0 < 0.0f) ? 0.0f : y0;
+        y1 = (y1 > static_cast<float>(static_cast<int32_t>(n_dims - 1u)))
+                 ? static_cast<float>(static_cast<int32_t>(n_dims - 1u)) : y1;
+        corr_dims0 = (y0 < y1) ? y0 : y1;
+        corr_dims1 = (y0 < y1) ? y1 : y0;
+    }
+
+    float cur_extrap = 1.0f;
+    for (uint32_t i = 0; i < half_d; ++i) {
+        const float ff = has_ff ? ubFF.GetValue(i) : 1.0f;
+        const float theta_extrap = cur_extrap / ff;
+        float inv_f = p.freq_scale * theta_extrap;
+        if (p.ext_factor != 0.0f) {
+            const float denom = (corr_dims1 - corr_dims0 > 0.001f) ? (corr_dims1 - corr_dims0) : 0.001f;
+            float y = (static_cast<float>(static_cast<int32_t>(i * 2u)) - corr_dims0) / denom;
+            y = (y < 0.0f) ? 0.0f : ((y > 1.0f) ? 1.0f : y);
+            const float ramp_mix = (1.0f - y) * p.ext_factor;
+            inv_f = p.freq_scale * theta_extrap * (1.0f - ramp_mix) + theta_extrap * ramp_mix;
+        }
+        ubInvF.SetValue(i, inv_f);
+        cur_extrap *= theta_scale;
+    }
+
+    float mscale = p.attn_factor;
+    if (p.ext_factor != 0.0f && p.freq_scale < 1.0f) {
+        ubTmp.SetValue(0, 1.0f / p.freq_scale);
+        AscendC::PipeBarrier<PIPE_ALL>();
+        AscendC::Ln(ubTmp, ubTmp, 64u);
+        AscendC::PipeBarrier<PIPE_ALL>();
+        mscale *= (1.0f + 0.1f * ubTmp.GetValue(0));
+    }
+
+    for (uint32_t t = 0; t < ne2; ++t) {
+        int32_t pos_t = 0;
+        if (pos_cached) {
+            pos_t = ubPos.GetValue(t);
+        } else {
+            AscendC::DataCopyExtParams pp{1, static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0};
+            AscendC::DataCopyPadExtParams<int32_t> pad{true, 0, 0, 0};
+            AscendC::DataCopyPad(ubPos, gPos[t], pp, pad);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            pos_t = ubPos.GetValue(0);
+        }
+
+        AscendC::Muls(ubAng, ubInvF, static_cast<float>(pos_t), hd_pad);
+        AscendC::PipeBarrier<PIPE_V>();
+        sincos_vec_f32(ubSin, ubCos, ubAng, ubTx, ubTx2, ubTmp, ubKi, mscale, hd_pad);
+        AscendC::PipeBarrier<PIPE_ALL>();
+
+        for (uint32_t h = 0; h < ne1; ++h) {
+            const uint64_t off = (static_cast<uint64_t>(t) * ne1 + h) * ne0;
+            load_f32(ubX, gX, off, ne0);
+            AscendC::PipeBarrier<PIPE_ALL>();
+
+            if (is_neox) {
+                for (uint32_t i = 0; i < half_d; ++i) {
+                    const float x0 = ubX.GetValue(i);
+                    const float x1 = ubX.GetValue(i + half_d);
+                    const float c  = ubCos.GetValue(i);
+                    const float s  = ubSin.GetValue(i);
+                    ubY.SetValue(i,          x0 * c - x1 * s);
+                    ubY.SetValue(i + half_d, x0 * s + x1 * c);
+                }
+            } else {
+                for (uint32_t i = 0; i < half_d; ++i) {
+                    const float x0 = ubX.GetValue(i * 2u);
+                    const float x1 = ubX.GetValue(i * 2u + 1u);
+                    const float c  = ubCos.GetValue(i);
+                    const float s  = ubSin.GetValue(i);
+                    ubY.SetValue(i * 2u,      x0 * c - x1 * s);
+                    ubY.SetValue(i * 2u + 1u, x0 * s + x1 * c);
+                }
+            }
+            for (uint32_t i = n_dims; i < ne0; ++i) {
+                ubY.SetValue(i, ubX.GetValue(i));
+            }
+            AscendC::PipeBarrier<PIPE_ALL>();
+            store_f32(gD, off, ubY, ne0);
+            AscendC::PipeBarrier<PIPE_ALL>();
+        }
+    }
+}

@@ -101,6 +101,62 @@ asckit_add_kernel(
         asckit_k_gemm_q8_0_planar
 )
 
+asckit_add_kernel(
+    NAME elementwise
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/elementwise/elementwise.cpp"
+    ENTRIES
+        asckit_k_ewise_f32
+        asckit_k_ewise_f16
+        asckit_k_scale_f32
+        asckit_k_clamp_f32
+)
+
+asckit_add_kernel(
+    NAME activation
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/elementwise/activation.cpp"
+    ENTRIES
+        asckit_k_unary_f32
+        asckit_k_unary_f16
+        asckit_k_glu_f32
+        asckit_k_glu_f16
+)
+
+asckit_add_kernel(
+    NAME norm
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/norm/norm.cpp"
+    ENTRIES
+        asckit_k_rms_norm_f32
+        asckit_k_add_rms_norm_f32
+        asckit_k_layer_norm_f32
+)
+
+asckit_add_kernel(
+    NAME rope
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/rope/rope.cpp"
+    ENTRIES
+        asckit_k_rope_f32
+)
+
+asckit_add_kernel(
+    NAME softmax
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/softmax/softmax.cpp"
+    ENTRIES
+        asckit_k_softmax_f32
+)
+
+asckit_add_kernel(
+    NAME embedding_kv
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/embedding_kv/embedding_kv.cpp"
+    ENTRIES
+        asckit_k_get_rows_f32
+        asckit_k_get_rows_f16
+        asckit_k_get_rows_q8_0_planar
+        asckit_k_set_rows_f32
+        asckit_k_set_rows_f16
+        asckit_k_cont_4d_f32
+        asckit_k_cont_4d_f16
+)
+
 asckit_finalize_kernels(
     OUT_SOURCES ASCKIT_KERNEL_EMBED_SOURCES
     TARGET_NAME asckit_kernels
@@ -117,6 +173,7 @@ set(ASCKIT_HOST_SOURCES
     src/ops/cast_copy.cpp
     src/ops/pack_quant.cpp
     src/ops/gemm.cpp
+    src/ops/phase3_ops.cpp
     ${ASCKIT_KERNEL_EMBED_SOURCES}
 )
 
