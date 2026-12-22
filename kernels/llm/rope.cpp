@@ -155,7 +155,9 @@ extern "C" __global__ __aicore__ void asckit_k_rope_f32(asckit_rope_params_t p) 
     const uint32_t n_dims = (p.n_dims > ne0) ? ne0 : p.n_dims;
     if (ne0 == 0 || ne1 == 0 || ne2 == 0) return;
 
-    const bool is_neox    = (p.mode & kModeNeoX) != 0;
+    const bool is_mrope   = (p.mode == 8u) || (p.mode == 40u);
+    const bool is_imrope  = (p.mode == 40u);
+    const bool is_neox    = ((p.mode & kModeNeoX) != 0) || is_mrope;
     const bool has_ff     = (p.freq_factors != 0);
     const uint32_t half_d = n_dims / 2u;
     const uint64_t total  = static_cast<uint64_t>(ne0) * ne1 * ne2;
@@ -164,7 +166,8 @@ extern "C" __global__ __aicore__ void asckit_k_rope_f32(asckit_rope_params_t p) 
     AscendC::GlobalTensor<int32_t> gPos;
     gX.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.x)), total);
     gD.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.dst)), total);
-    gPos.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(static_cast<uintptr_t>(p.pos)), ne2);
+    gPos.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(static_cast<uintptr_t>(p.pos)),
+                         is_mrope ? (4u * ne2) : ne2);
     if (has_ff) {
         gFF.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.freq_factors)), half_d);
     }
@@ -357,7 +360,9 @@ extern "C" __global__ __aicore__ void asckit_k_rope_f32(asckit_rope_params_t p) 
         pipe.InitBuffer(bTmp,  cs_elems * sizeof(float));
         pipe.InitBuffer(bKi,   cs_elems * sizeof(int32_t));
         pipe.InitBuffer(bFF,   hd_pad * sizeof(float));
-        pipe.InitBuffer(bPos,  asckit::hw::align_up_u32((ne2 <= 4096u) ? ne2 : 64u, 64u) * sizeof(int32_t));
+        const uint32_t pos_buf_elems = is_mrope ? (ne2 <= 1024u ? 4u * ne2 : 64u)
+                                                : (ne2 <= 4096u ? ne2 : 64u);
+        pipe.InitBuffer(bPos,  asckit::hw::align_up_u32(pos_buf_elems, 64u) * sizeof(int32_t));
         pipe.InitBuffer(bT0,   t_buf_el * sizeof(float));
         pipe.InitBuffer(bT1,   t_buf_el * sizeof(float));
 
@@ -374,9 +379,10 @@ extern "C" __global__ __aicore__ void asckit_k_rope_f32(asckit_rope_params_t p) 
         auto ubT0   = bT0.Get<float>();
         auto ubT1   = bT1.Get<float>();
 
-        const bool pos_cached = (ne2 <= 4096u);
+        const bool pos_cached = is_mrope ? (ne2 <= 1024u) : (ne2 <= 4096u);
         if (pos_cached) {
-            AscendC::DataCopyExtParams pp{1, ne2 * static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0};
+            const uint32_t pos_cnt = is_mrope ? (4u * ne2) : ne2;
+            AscendC::DataCopyExtParams pp{1, pos_cnt * static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0};
             AscendC::DataCopyPadExtParams<int32_t> pad{true, 0, 0, 0};
             AscendC::DataCopyPad(ubPos, gPos[0], pp, pad);
             AscendC::PipeBarrier<PIPE_ALL>();
@@ -433,7 +439,55 @@ extern "C" __global__ __aicore__ void asckit_k_rope_f32(asckit_rope_params_t p) 
         for (uint32_t t0 = 0; t0 < ne2; t0 += cs_bt) {
             const uint32_t nt = (ne2 - t0 < cs_bt) ? (ne2 - t0) : cs_bt;
             // Compute angles for all `nt` tokens, then run ONE full-width vector sincos!
-            if (pos_cached) {
+            if (is_mrope) {
+                const int32_t s0 = p.sections[0];
+                const int32_t s1 = p.sections[1];
+                const int32_t s2 = p.sections[2];
+                const int32_t s3 = p.sections[3];
+                const int32_t sect_dims = s0 + s1 + s2 + s3;
+                const int32_t sec_w = s0 + s1;
+                const int32_t sec_e = sec_w + s2;
+                for (uint32_t ti = 0; ti < nt; ++ti) {
+                    const uint32_t tt = t0 + ti;
+                    int32_t pt, ph, pw, pe;
+                    if (pos_cached) {
+                        pt = ubPos.GetValue(tt);
+                        ph = ubPos.GetValue(tt + ne2);
+                        pw = ubPos.GetValue(tt + 2u * ne2);
+                        pe = ubPos.GetValue(tt + 3u * ne2);
+                    } else {
+                        pt = gPos.GetValue(tt);
+                        ph = gPos.GetValue(tt + ne2);
+                        pw = gPos.GetValue(tt + 2u * ne2);
+                        pe = gPos.GetValue(tt + 3u * ne2);
+                    }
+                    if (pt == ph && pt == pw && (s3 == 0 || pt == pe)) {
+                        AscendC::Muls(ubAng[ti * hd_pad], ubInvF, static_cast<float>(pt), hd_pad);
+                    } else {
+                        const float fpt = static_cast<float>(pt);
+                        const float fph = static_cast<float>(ph);
+                        const float fpw = static_cast<float>(pw);
+                        const float fpe = static_cast<float>(pe);
+                        for (uint32_t i = 0; i < half_d; ++i) {
+                            const int32_t sector = (sect_dims > 0) ? (static_cast<int32_t>(i) % sect_dims) : 0;
+                            float pf = fpt;
+                            if (is_imrope) {
+                                if ((sector % 3) == 1 && sector < 3 * s1)      pf = fph;
+                                else if ((sector % 3) == 2 && sector < 3 * s2) pf = fpw;
+                                else if ((sector % 3) == 0 && sector < 3 * s0) pf = fpt;
+                                else                                           pf = fpe;
+                            } else {
+                                if (sector < s0)          pf = fpt;
+                                else if (sector < sec_w)  pf = fph;
+                                else if (sector < sec_e)  pf = fpw;
+                                else                      pf = fpe;
+                            }
+                            ubAng.SetValue(ti * hd_pad + i, ubInvF.GetValue(i) * pf);
+                        }
+                        AscendC::PipeBarrier<PIPE_ALL>();
+                    }
+                }
+            } else if (pos_cached) {
                 for (uint32_t ti = 0; ti < nt; ++ti) {
                     const float pos_f = static_cast<float>(ubPos.GetValue(t0 + ti));
                     AscendC::Muls(ubAng[ti * hd_pad], ubInvF, pos_f, hd_pad);

@@ -47,6 +47,25 @@ ASCKIT_API asckit_status_t asckit_llm_rope_f32(asckit_ctx_t   ctx,
                                                float          beta_fast,
                                                float          beta_slow);
 
+ASCKIT_API asckit_status_t asckit_llm_rope_multi_f32(asckit_ctx_t   ctx,
+                                                     const float*   x,
+                                                     const int32_t* pos,
+                                                     const float*   freq_factors,
+                                                     float*         dst,
+                                                     int64_t        ne0,
+                                                     int64_t        ne1,
+                                                     int64_t        ne2,
+                                                     int32_t        n_dims,
+                                                     int32_t        mode,
+                                                     int32_t        n_ctx_orig,
+                                                     float          freq_base,
+                                                     float          freq_scale,
+                                                     float          ext_factor,
+                                                     float          attn_factor,
+                                                     float          beta_fast,
+                                                     float          beta_slow,
+                                                     const int32_t  sections[4]);
+
 /* Fused QK-norm + NeoX RoPE (fast path: head_dim == 128, cached cos/sin LUT). */
 ASCKIT_API asckit_status_t asckit_llm_rms_norm_rope_f32(asckit_ctx_t   ctx,
                                                         const float*   x,

@@ -413,9 +413,41 @@ __aicore__ inline void cont_4d_impl(const asckit_cont4d_params_t& p) {
         return;
     }
 
+    // Fast 2D-contiguous slice copy when inner [ne0, ne1] is already contiguous (e.g. beta_sigmoid [1,32,T,1] nb2=256)!
+    // NOTE: DataCopyPad merges bursts when src_gap == 0, which would break the per-row 32B-padded Gather path below.
+    if (inner_contig && p.nb1 == row_bytes && ne0 > 0u && ne1 > 0u) {
+        const uint64_t slice_elems = static_cast<uint64_t>(ne0) * ne1;
+        const uint32_t tile_elems  = (kRowChunk < slice_elems) ? kRowChunk : static_cast<uint32_t>(slice_elems);
+        AscendC::TPipe spipe;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> bS;
+        spipe.InitBuffer(bS, ((tile_elems + 63u) & ~63u) * sizeof(T));
+        auto ubS = bS.Get<T>();
+        const AscendC::DataCopyPadExtParams<T> pad{false, 0u, 0u, static_cast<T>(0)};
+        uint64_t dst_off = 0;
+        for (uint32_t i3 = 0; i3 < ne3; ++i3) {
+            for (uint32_t i2 = 0; i2 < ne2; ++i2) {
+                const uint64_t base_off = static_cast<uint64_t>(i2) * p.nb2 +
+                                          static_cast<uint64_t>(i3) * p.nb3;
+                for (uint64_t e0 = 0; e0 < slice_elems; e0 += tile_elems) {
+                    const uint32_t cnt = (slice_elems - e0 < tile_elems)
+                                         ? static_cast<uint32_t>(slice_elems - e0) : tile_elems;
+                    const uint32_t cbytes = cnt * static_cast<uint32_t>(sizeof(T));
+                    AscendC::GlobalTensor<T> gSrc;
+                    gSrc.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(src_base + static_cast<uintptr_t>(base_off + e0 * sizeof(T))), cnt);
+                    AscendC::DataCopyPad(ubS, gSrc[0], AscendC::DataCopyExtParams{1u, cbytes, 0u, 0u, 0u}, pad);
+                    AscendC::PipeBarrier<PIPE_ALL>();
+                    AscendC::DataCopyPad(gD[dst_off + e0], ubS, AscendC::DataCopyExtParams{1u, cbytes, 0u, 0u, 0u});
+                    AscendC::PipeBarrier<PIPE_ALL>();
+                }
+                dst_off += slice_elems;
+            }
+        }
+        return;
+    }
+
     // Fast batched 2D Gather pack path for unaligned small rows (e.g. Qwen3.5 conv_state [3, 6144] nb1=16B!):
     // Zero scalar UB loops! Turns 6,144 per-row DMAs into ~6 burst DMAs + 6 hardware Gather instructions!
-    if (inner_contig && ne0 > 0u && ne0 <= 64u && p.nb1 >= row_bytes &&
+    if (inner_contig && ne0 > 0u && ne0 <= 64u && ne1 >= 64u && p.nb1 > row_bytes &&
         ((p.nb1 - row_bytes) <= 65535u) && (p.nb1 < (1u << 20))) {
         constexpr uint32_t kAlignE = 32u / sizeof(T);
         constexpr uint32_t kTR     = 512u;

@@ -104,6 +104,60 @@ ASCKIT_API asckit_status_t asckit_llm_rope_f32(asckit_ctx_t   ctx,
     return launch_bundle(ctx, "rope", "asckit_k_rope_f32", &p, sizeof(p));
 }
 
+ASCKIT_API asckit_status_t asckit_llm_rope_multi_f32(asckit_ctx_t   ctx,
+                                                     const float*   x,
+                                                     const int32_t* pos,
+                                                     const float*   freq_factors,
+                                                     float*         dst,
+                                                     int64_t        ne0,
+                                                     int64_t        ne1,
+                                                     int64_t        ne2,
+                                                     int32_t        n_dims,
+                                                     int32_t        mode,
+                                                     int32_t        n_ctx_orig,
+                                                     float          freq_base,
+                                                     float          freq_scale,
+                                                     float          ext_factor,
+                                                     float          attn_factor,
+                                                     float          beta_fast,
+                                                     float          beta_slow,
+                                                     const int32_t  sections[4]) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (x == nullptr || pos == nullptr || dst == nullptr || sections == nullptr ||
+        !fits_u32(ne0) || !fits_u32(ne1) || !fits_u32(ne2) || n_dims <= 0 || (n_dims & 1) != 0) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_llm_rope_multi_f32: invalid argument");
+    }
+    if (ne0 == 0 || ne1 == 0 || ne2 == 0) return ASCKIT_OK;
+    if (ne0 > 1024) {
+        return ctx->fail(ASCKIT_ERR_UNSUPPORTED, "asckit_llm_rope_multi_f32: head_dim > 1024 unsupported");
+    }
+    if (mode != 8 && mode != 40) {
+        return ctx->fail(ASCKIT_ERR_UNSUPPORTED,
+                         "asckit_llm_rope_multi_f32: only MROPE(8) and IMROPE(40) supported");
+    }
+
+    asckit_rope_params_t p{};
+    p.x            = dev_addr(x);
+    p.pos          = dev_addr(pos);
+    p.freq_factors = dev_addr(freq_factors);
+    p.dst          = dev_addr(dst);
+    p.ne0          = static_cast<uint32_t>(ne0);
+    p.ne1          = static_cast<uint32_t>(ne1);
+    p.ne2          = static_cast<uint32_t>(ne2);
+    p.n_dims       = static_cast<uint32_t>(n_dims);
+    p.mode         = static_cast<uint32_t>(mode);
+    p.n_ctx_orig   = static_cast<uint32_t>(n_ctx_orig > 0 ? n_ctx_orig : 1);
+    p.freq_base    = freq_base;
+    p.freq_scale   = freq_scale;
+    p.ext_factor   = ext_factor;
+    p.attn_factor  = attn_factor;
+    p.beta_fast    = beta_fast;
+    p.beta_slow    = beta_slow;
+    for (int i = 0; i < 4; ++i) p.sections[i] = sections[i];
+    return launch_bundle(ctx, "rope", "asckit_k_rope_f32", &p, sizeof(p));
+}
+
 ASCKIT_API asckit_status_t asckit_llm_rms_norm_rope_f32(asckit_ctx_t   ctx,
                                                         const float*   x,
                                                         const float*   w,

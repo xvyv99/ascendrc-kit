@@ -189,6 +189,7 @@ typedef struct asckit_rope_params {
     uint64_t sin_lut;      // optional [lut_rows, half_d] float32
     uint32_t lut_rows;
     uint32_t reserved;
+    int32_t  sections[4];  // MROPE/IMROPE sections [t, h, w, e]
 } asckit_rope_params_t;
 
 typedef struct asckit_rms_rope_params {
