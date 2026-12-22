@@ -93,17 +93,19 @@ extern "C" __global__ __aicore__ void asckit_k_gemv_q4_0_i4nz(asckit_q8_gemm_par
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::A1>  bufA1;
     AscendC::TBuf<AscendC::TPosition::B1>  bufB1;
-    AscendC::TBuf<AscendC::TPosition::A2>  bufA2;
+    AscendC::TQue<AscendC::QuePosition::A2, 2> qA2;
     AscendC::TQue<AscendC::QuePosition::B2, 2> qB2;
     AscendC::TBuf<AscendC::TPosition::CO1> bufC;
 
     AscendC::TBuf<AscendC::TPosition::VECCALC> bP, bUnp, bScH, bScF, bAScBrcb, bZpBrcb;
     AscendC::TBuf<AscendC::TPosition::VECCALC> bCI32, bCF32, bAcc, bASc, bMask;
 
-    // UB: 64(P[2]) + 64(Unp) + 8(ScH[2]) + 16(ScF[2]) + 8(ASc) + 8(Zp) + 8(CI32) + 8(CF32) + 16(Acc[32]) + 1 = 201 KB <= 248 KB.
+    // L1: 128(A1) + 128(B1[2]) = 256 KB << 1 MB.
+    // L0: 16(A2[2]) + 64(B2[2]) + 128(CO1[2]).
+    // UB: 64(P[2]) + 64(Unp) + 8(ScH[2]) + 16(ScF[2]) + 16(ASc[2]) + 16(Zp[2]) + 8(CI32) + 8(CF32) + 16(Acc[32]) + 1 = 217 KB <= 248 KB.
     pipe.InitBuffer(bufA1,    BM * 8192u * sizeof(int8_t));
     pipe.InitBuffer(bufB1,    2 * 2 * kHalfI8 * sizeof(int8_t));
-    pipe.InitBuffer(bufA2,    kHalfBlks * BM * 32u * sizeof(int8_t));
+    pipe.InitBuffer(qA2,      2, kHalfBlks * BM * 32u * sizeof(int8_t));
     pipe.InitBuffer(qB2,      2, kHalfI8 * sizeof(int8_t));
     pipe.InitBuffer(bufC,     2 * kBG * kTileC * sizeof(int32_t));
 
@@ -111,8 +113,8 @@ extern "C" __global__ __aicore__ void asckit_k_gemv_q4_0_i4nz(asckit_q8_gemm_par
     pipe.InitBuffer(bUnp,     2 * kHalfU16 * sizeof(uint16_t));
     pipe.InitBuffer(bScH,     2 * kHalfSc * sizeof(half));
     pipe.InitBuffer(bScF,     2 * kHalfSc * sizeof(float));
-    pipe.InitBuffer(bAScBrcb, kHalfSc * sizeof(float));
-    pipe.InitBuffer(bZpBrcb,  kHalfSc * sizeof(float));
+    pipe.InitBuffer(bAScBrcb, 2 * kHalfSc * sizeof(float));
+    pipe.InitBuffer(bZpBrcb,  2 * kHalfSc * sizeof(float));
     pipe.InitBuffer(bCI32,    kHalfSc * sizeof(int32_t));
     pipe.InitBuffer(bCF32,    kHalfSc * sizeof(float));
     pipe.InitBuffer(bAcc,     kNTB * BN * sizeof(float));
@@ -122,21 +124,22 @@ extern "C" __global__ __aicore__ void asckit_k_gemv_q4_0_i4nz(asckit_q8_gemm_par
     auto a1        = bufA1.Get<int8_t>();
     auto b1_0      = bufB1.Get<int8_t>()[0];
     auto b1_1      = bufB1.Get<int8_t>()[2 * kHalfI8];
-    auto a2_cur    = bufA2.Get<int8_t>();
     auto c_0       = bufC.Get<int32_t>()[0];
     auto c_1       = bufC.Get<int32_t>()[kBG * kTileC];
 
-    auto ubP_0     = bP.Get<uint16_t>()[0];
-    auto ubP_1     = bP.Get<uint16_t>()[kHalfU16];
-    auto ubLo_u16  = bUnp.Get<uint16_t>()[0];
-    auto ubHi_u16  = bUnp.Get<uint16_t>()[kHalfU16];
-    auto ubUnp_i8  = bUnp.Get<int8_t>();
-    auto ubScH_0   = bScH.Get<half>()[0];
-    auto ubScH_1   = bScH.Get<half>()[kHalfSc];
-    auto ubScF_0   = bScF.Get<float>()[0];
-    auto ubScF_1   = bScF.Get<float>()[kHalfSc];
-    auto ubAScBrcb = bAScBrcb.Get<float>();
-    auto ubZpBrcb  = bZpBrcb.Get<float>();
+    auto ubP_0       = bP.Get<uint16_t>()[0];
+    auto ubP_1       = bP.Get<uint16_t>()[kHalfU16];
+    auto ubLo_u16    = bUnp.Get<uint16_t>()[0];
+    auto ubHi_u16    = bUnp.Get<uint16_t>()[kHalfU16];
+    auto ubUnp_i8    = bUnp.Get<int8_t>();
+    auto ubScH_0     = bScH.Get<half>()[0];
+    auto ubScH_1     = bScH.Get<half>()[kHalfSc];
+    auto ubScF_0     = bScF.Get<float>()[0];
+    auto ubScF_1     = bScF.Get<float>()[kHalfSc];
+    auto ubAScBrcb_0 = bAScBrcb.Get<float>()[0];
+    auto ubAScBrcb_1 = bAScBrcb.Get<float>()[kHalfSc];
+    auto ubZpBrcb_0  = bZpBrcb.Get<float>()[0];
+    auto ubZpBrcb_1  = bZpBrcb.Get<float>()[kHalfSc];
     auto ubCI32    = bCI32.Get<int32_t>();
     auto ubCF32    = bCF32.Get<float>();
     auto ubAcc     = bAcc.Get<float>();
@@ -228,12 +231,14 @@ extern "C" __global__ __aicore__ void asckit_k_gemv_q4_0_i4nz(asckit_q8_gemm_par
         AscendC::Duplicate(ubAcc, 0.0f, nt_cnt * BN);
         AscendC::PipeBarrier<PIPE_V>();
 
-        // Prologue: prefetch step 0 & unpack step 0 into b1_0 + load a2_cur for kh=0!
+        // Prologue: prefetch step 0 & unpack step 0 into b1_0 + load a2_cur via qA2 for kh=0!
+        auto a2_cur = qA2.template AllocTensor<int8_t>();
         AscendC::LoadData(a2_cur, a1[0],
                           AscendC::LoadData2DParams(0, static_cast<uint16_t>(kHalfBlks), 1, 0, 0, false, 0));
+        qA2.EnQue(a2_cur);
         for (uint32_t i = 0u; i < kHalfBlks; ++i) {
-            AscendC::Duplicate(ubAScBrcb[i * BN], a_sc_eo[i], BN);
-            AscendC::Duplicate(ubZpBrcb[i * BN],  a_zp_eo[i], BN);
+            AscendC::Duplicate(ubAScBrcb_0[i * BN], a_sc_eo[i], BN);
+            AscendC::Duplicate(ubZpBrcb_0[i * BN],  a_zp_eo[i], BN);
         }
         AscendC::PipeBarrier<PIPE_V>();
 
@@ -264,19 +269,22 @@ extern "C" __global__ __aicore__ void asckit_k_gemv_q4_0_i4nz(asckit_q8_gemm_par
             AscendC::Cast(ubScF_0, ubScH_0, AscendC::RoundMode::CAST_NONE, kHalfSc);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Mul(ubScF_0, ubScF_0, ubAScBrcb, kHalfSc);
+            AscendC::Mul(ubScF_0, ubScF_0, ubAScBrcb_0, kHalfSc);
             AscendC::PipeBarrier<PIPE_V>();
         }
 
         uint32_t loaded_kh = 0u;
+        a2_cur = qA2.template DeQue<int8_t>();
 
         for (uint32_t step = 0u; step < batch_steps; ++step) {
             const uint32_t kh  = step / nt_cnt;
             const uint32_t ni  = step % nt_cnt;
             const uint32_t cur = step & 1u;
+            const uint32_t aslot = kh & 1u;
             const event_t  ev  = cur ? EVENT_ID1 : EVENT_ID0;
             auto b1_cur  = cur ? b1_1    : b1_0;
             auto scf_cur = cur ? ubScF_1 : ubScF_0;
+            auto zp_cur  = aslot ? ubZpBrcb_1 : ubZpBrcb_0;
             auto acc_t   = ubAcc[ni * BN];
 
             // 1. Issue BOTH eo=0 AND eo=1 Cube MMADs (16x Mmad -> 64 KB compute) immediately!
@@ -313,19 +321,31 @@ extern "C" __global__ __aicore__ void asckit_k_gemv_q4_0_i4nz(asckit_q8_gemm_par
             }
             AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE3>(ev);
 
-            // 2. OVERLAP: While 16x Mmad runs on Cube, unpack step+1 (PIPE_V) + copy UB->L1 (MTE3) + prefetch step+2 (MTE2)!
+            // 2. OVERLAP: While 16x Mmad runs on Cube, unpack step+1 (PIPE_V) + copy UB->L1 (MTE3)
+            //    + prefetch step+2 (MTE2) + double-buffered qA2 load (ZERO PIPE_ALL, ZERO event conflict!).
             const bool has_next = (step + 1u < batch_steps);
             const uint32_t nstep = step + 1u;
             const uint32_t nkh   = has_next ? (nstep / nt_cnt) : kh;
             const uint32_t nxt   = nstep & 1u;
             const event_t  nev   = nxt ? EVENT_ID1 : EVENT_ID0;
             const bool kh_switch = has_next && (nkh != loaded_kh);
+            const uint32_t naslot = nkh & 1u;
+
+            if (kh_switch) {
+                qA2.FreeTensor(a2_cur);
+                auto a2_nxt = qA2.template AllocTensor<int8_t>();
+                AscendC::LoadData(a2_nxt, a1[nkh * kHalfBlks * BM * 32u],
+                                  AscendC::LoadData2DParams(0, static_cast<uint16_t>(kHalfBlks), 1, 0, 0, false, 0));
+                qA2.EnQue(a2_nxt);
+            }
 
             if (has_next) {
                 auto p_nxt   = nxt ? ubP_1   : ubP_0;
                 auto sch_nxt = nxt ? ubScH_1 : ubScH_0;
                 auto scf_nxt = nxt ? ubScF_1 : ubScF_0;
                 auto b1_nxt  = nxt ? b1_1    : b1_0;
+                auto asc_nxt = naslot ? ubAScBrcb_1 : ubAScBrcb_0;
+                auto zp_nxt  = naslot ? ubZpBrcb_1  : ubZpBrcb_0;
 
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(nev);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
@@ -339,10 +359,14 @@ extern "C" __global__ __aicore__ void asckit_k_gemv_q4_0_i4nz(asckit_q8_gemm_par
 
                 AscendC::Cast(scf_nxt, sch_nxt, AscendC::RoundMode::CAST_NONE, kHalfSc);
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(nev);
-                if (!kh_switch) {
-                    AscendC::PipeBarrier<PIPE_V>();
-                    AscendC::Mul(scf_nxt, scf_nxt, ubAScBrcb, kHalfSc);
+                if (kh_switch) {
+                    for (uint32_t i = 0u; i < kHalfBlks; ++i) {
+                        AscendC::Duplicate(asc_nxt[i * BN], a_sc_eo[nkh * kHalfBlks + i], BN);
+                        AscendC::Duplicate(zp_nxt[i * BN],  a_zp_eo[nkh * kHalfBlks + i], BN);
+                    }
                 }
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Mul(scf_nxt, scf_nxt, asc_nxt, kHalfSc);
 
                 // Queue step+2 GM->UB prefetch asynchronously!
                 if (step + 2u < batch_steps) {
@@ -378,7 +402,7 @@ extern "C" __global__ __aicore__ void asckit_k_gemv_q4_0_i4nz(asckit_q8_gemm_par
             AscendC::Cast(ubCF32, ubCI32, AscendC::RoundMode::CAST_NONE, kHalfSc);
             AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Sub(ubCF32, ubCF32, ubZpBrcb, kHalfSc);
+            AscendC::Sub(ubCF32, ubCF32, zp_cur, kHalfSc);
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::Mul(ubCF32, ubCF32, scf_cur, kHalfSc);
             AscendC::PipeBarrier<PIPE_V>();
@@ -392,22 +416,12 @@ extern "C" __global__ __aicore__ void asckit_k_gemv_q4_0_i4nz(asckit_q8_gemm_par
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::Add(acc_t,     acc_t,     ubCF32[0],     128u);
 
-            // Switch a2_cur / a_sc / a_zp only once per `nt_cnt` (up to 32x fewer!)
             if (kh_switch) {
-                auto scf_nxt = nxt ? ubScF_1 : ubScF_0;
-                AscendC::PipeBarrier<PIPE_ALL>();
-                AscendC::LoadData(a2_cur, a1[nkh * kHalfBlks * BM * 32u],
-                                  AscendC::LoadData2DParams(0, static_cast<uint16_t>(kHalfBlks), 1, 0, 0, false, 0));
-                for (uint32_t i = 0u; i < kHalfBlks; ++i) {
-                    AscendC::Duplicate(ubAScBrcb[i * BN], a_sc_eo[nkh * kHalfBlks + i], BN);
-                    AscendC::Duplicate(ubZpBrcb[i * BN],  a_zp_eo[nkh * kHalfBlks + i], BN);
-                }
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Mul(scf_nxt, scf_nxt, ubAScBrcb, kHalfSc);
-                AscendC::PipeBarrier<PIPE_ALL>();
+                a2_cur = qA2.template DeQue<int8_t>();
                 loaded_kh = nkh;
             }
         }
+        qA2.FreeTensor(a2_cur);
 
         // Single contiguous burst write (up to 16 KB) per nb batch!
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID1);
@@ -425,6 +439,42 @@ extern "C" __global__ __aicore__ void asckit_k_gemv_q4_0_i4nz(asckit_q8_gemm_par
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
     AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
     AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID1);
+}
+
+// 4x-unrolled full-width 256B split: [128, 32] -> [2, 128, 16] half/uint16 via dav-m300 vsldb(blkStride=2)!
+// 8x fewer instructions than Adds(mask=16), ZERO PipeBarrier, writes 4 KB contiguous for full-speed MTE3!
+__aicore__ inline void split_128x32_to_2x128x16_u16(
+    const AscendC::LocalTensor<uint16_t>& ubDstLo,
+    const AscendC::LocalTensor<uint16_t>& ubDstHi,
+    const AscendC::LocalTensor<uint16_t>& ubSrc) {
+    __ubuf__ uint16_t* pLo = (__ubuf__ uint16_t*)ubDstLo.GetPhyAddr();
+    __ubuf__ uint16_t* pHi = (__ubuf__ uint16_t*)ubDstHi.GetPhyAddr();
+    __ubuf__ uint16_t* pS  = (__ubuf__ uint16_t*)ubSrc.GetPhyAddr();
+    __VEC_SCOPE__ {
+        vector_u16 l0, l1, l2, l3, h0, h1, h2, h3;
+        vector_bool preg = pset_b16(PAT_ALL);
+        uint32_t sc = (2u << 16);
+        for (uint16_t j = 0; j < 4u; ++j) {
+            const uint32_t os = static_cast<uint32_t>(j) * 1024u;
+            const uint32_t od = static_cast<uint32_t>(j) * 512u;
+            vsldb(l0, pS + os,         sc, preg);
+            vsldb(l1, pS + os + 256u,  sc, preg);
+            vsldb(l2, pS + os + 512u,  sc, preg);
+            vsldb(l3, pS + os + 768u,  sc, preg);
+            vsldb(h0, pS + os + 16u,   sc, preg);
+            vsldb(h1, pS + os + 272u,  sc, preg);
+            vsldb(h2, pS + os + 528u,  sc, preg);
+            vsldb(h3, pS + os + 784u,  sc, preg);
+            vsts(l0, pLo, od,         NORM_B16, preg);
+            vsts(l1, pLo, od + 128u,  NORM_B16, preg);
+            vsts(l2, pLo, od + 256u,  NORM_B16, preg);
+            vsts(l3, pLo, od + 384u,  NORM_B16, preg);
+            vsts(h0, pHi, od,         NORM_B16, preg);
+            vsts(h1, pHi, od + 128u,  NORM_B16, preg);
+            vsts(h2, pHi, od + 256u,  NORM_B16, preg);
+            vsts(h3, pHi, od + 384u,  NORM_B16, preg);
+        }
+    }
 }
 
 // Triple-buffered (MTE2 || V || MTE3) pure-vector dequant: Q4_0 i4nz-slab1024 -> FP16 NZ128-slab1024!
@@ -452,6 +502,8 @@ extern "C" __global__ __aicore__ void asckit_k_dequant_q4_0_i4nz_to_f16(
     AscendC::TQue<AscendC::QuePosition::VECOUT, 2> qDst;
     AscendC::TBuf<AscendC::TPosition::VECCALC> bUnp, bSc32, bTmp, bMask;
 
+    // UB: 2*8(qQs) + 2*1(qSc) + 2*32(qDst) + 16(unp) + 16(sc32) + 16(tmp) + 0.25 = 130.25 KB <= 248 KB!
+    // Uses 4x-unrolled vsldb(blkStride=2) full-width 256B split -> 32 KB contiguous GM burst!
     pipe.InitBuffer(qQs,   2, kTileU16 * sizeof(uint16_t));
     pipe.InitBuffer(qSc,   2, 2u * kScPerHalf * sizeof(half));
     pipe.InitBuffer(qDst,  2, kOutElems * sizeof(half));
@@ -466,13 +518,13 @@ extern "C" __global__ __aicore__ void asckit_k_dequant_q4_0_i4nz_to_f16(
     auto ubHi_i8  = bUnp.Get<int8_t>()[kParityEl];
     auto ubSc32   = bSc32.Get<half>();
     auto ubTmp    = bTmp.Get<half>();
+    auto ubTmp_u16 = bTmp.Get<uint16_t>();
     auto ubMask   = bMask.Get<uint16_t>();
 
     AscendC::Duplicate(ubMask, static_cast<uint16_t>(0x0F0Fu), 128u);
     AscendC::PipeBarrier<PIPE_V>();
 
-    const AscendC::BrcbRepeatParams  brcb_p(2, 16);
-    const AscendC::UnaryRepeatParams split_rp(1, 1, 1, 2);
+    const AscendC::BrcbRepeatParams brcb_p(2, 16);
 
     for (uint64_t h = 0u; h < n_halves; ++h) {
         const uint64_t h_qs_base  = h * (4u * kTileU16);
@@ -491,8 +543,8 @@ extern "C" __global__ __aicore__ void asckit_k_dequant_q4_0_i4nz_to_f16(
             lQs = qQs.DeQue<uint16_t>();
             lSc = qSc.DeQue<half>();
             auto lDst = qDst.AllocTensor<half>();
+            auto lDst_u16 = lDst.template ReinterpretCast<uint16_t>();
 
-            // 4x-unrolled fused unpack: 4096 uint16 = 8 groups of 512!
             unpack_q4_u16_fused4<8u>(ubLo_u16, ubHi_u16, lQs, ubMask);
             qQs.FreeTensor(lQs);
             AscendC::PipeBarrier<PIPE_V>();
@@ -507,8 +559,7 @@ extern "C" __global__ __aicore__ void asckit_k_dequant_q4_0_i4nz_to_f16(
             AscendC::PipeBarrier<PIPE_V>();
             for (uint32_t bp = 0u; bp < kPairs; ++bp) {
                 const uint32_t dst_o = (2u * bp) * 4096u;
-                AscendC::Adds(lDst[dst_o],         ubTmp[bp * 4096u],       static_cast<half>(0), 16u, 128u, split_rp);
-                AscendC::Adds(lDst[dst_o + 2048u], ubTmp[bp * 4096u + 16u], static_cast<half>(0), 16u, 128u, split_rp);
+                split_128x32_to_2x128x16_u16(lDst_u16[dst_o], lDst_u16[dst_o + 2048u], ubTmp_u16[bp * 4096u]);
             }
             AscendC::PipeBarrier<PIPE_V>();
 
@@ -523,8 +574,7 @@ extern "C" __global__ __aicore__ void asckit_k_dequant_q4_0_i4nz_to_f16(
             AscendC::PipeBarrier<PIPE_V>();
             for (uint32_t bp = 0u; bp < kPairs; ++bp) {
                 const uint32_t dst_o = (2u * bp + 1u) * 4096u;
-                AscendC::Adds(lDst[dst_o],         ubTmp[bp * 4096u],       static_cast<half>(0), 16u, 128u, split_rp);
-                AscendC::Adds(lDst[dst_o + 2048u], ubTmp[bp * 4096u + 16u], static_cast<half>(0), 16u, 128u, split_rp);
+                split_128x32_to_2x128x16_u16(lDst_u16[dst_o], lDst_u16[dst_o + 2048u], ubTmp_u16[bp * 4096u]);
             }
 
             qDst.EnQue(lDst);
