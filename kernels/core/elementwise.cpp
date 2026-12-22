@@ -295,6 +295,37 @@ extern "C" __global__ __aicore__ void asckit_k_scale_f32(asckit_ewise_params_t p
     const uint64_t n = p.rows * p.cols;
     if (n == 0) return;
 
+    const float scale = p.scalar0;
+    const float bias  = p.scalar1;
+
+    // Fast single-burst path for n <= 24576 (covers M=1..3 at width 8192 in 1 DMA round-trip).
+    if (n <= 24576u) {
+        const uint32_t cnt  = static_cast<uint32_t>(n);
+        const uint32_t cpad = asckit::hw::align_up_u32(cnt, 64u);
+        AscendC::TPipe pipe;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> bIn, bOut;
+        pipe.InitBuffer(bIn,  cpad * sizeof(float));
+        pipe.InitBuffer(bOut, cpad * sizeof(float));
+        auto ubIn  = bIn.Get<float>();
+        auto ubOut = bOut.Get<float>();
+        AscendC::GlobalTensor<float> gS, gD;
+        gS.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.a)), n);
+        gD.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.dst)), n);
+        load_slice(ubIn, gS, 0u, cnt);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+        AscendC::Muls(ubOut, ubIn, scale, cpad);
+        if (bias != 0.0f) {
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Adds(ubOut, ubOut, bias, cpad);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        store_slice(gD, 0u, ubOut, cnt);
+        AscendC::PipeBarrier<PIPE_MTE3>();
+        return;
+    }
+
     AscendC::TPipe pipe;
     AscendC::TQue<AscendC::QuePosition::VECIN, kBufNum>  qIn;
     AscendC::TQue<AscendC::QuePosition::VECOUT, kBufNum> qOut;
@@ -304,9 +335,6 @@ extern "C" __global__ __aicore__ void asckit_k_scale_f32(asckit_ewise_params_t p
     AscendC::GlobalTensor<float> gS, gD;
     gS.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.a)), n);
     gD.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.dst)), n);
-
-    const float scale = p.scalar0;
-    const float bias  = p.scalar1;
 
     for (uint64_t off = 0; off < n; off += kEwiseTileElems) {
         const uint32_t cnt  = (n - off < kEwiseTileElems) ? static_cast<uint32_t>(n - off) : kEwiseTileElems;

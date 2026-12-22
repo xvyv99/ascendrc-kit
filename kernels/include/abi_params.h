@@ -151,6 +151,20 @@ typedef struct asckit_gdn_params {
     uint64_t state_seq_stride;
 } asckit_gdn_params_t;
 
+typedef struct asckit_gdn_replay_params {
+    asckit_gdn_params_t base;
+    uint64_t pend_k;        // [S_v, H_k, n_pend, n_seqs] float32 (may be strided)
+    uint64_t pend_v;        // [S_v, H_v, n_pend, n_seqs] float32
+    uint64_t pend_gb;       // [g0,  H_v, 2*n_pend, n_seqs] float32 (gates then betas)
+    uint64_t n_rep;         // [n_seqs] int32
+    uint32_t n_pend;
+    uint32_t keep;          // 0: write final state, 1: write committed state after replay
+    // Element strides for pend_k, pend_v, pend_gb
+    uint64_t pk_nb1, pk_nb2, pk_nb3;
+    uint64_t pv_nb1, pv_nb2, pv_nb3;
+    uint64_t pgb_nb1, pgb_nb2, pgb_nb3;
+} asckit_gdn_replay_params_t;
+
 typedef struct asckit_ewise_params {
     uint64_t a;
     uint64_t b;
@@ -466,6 +480,7 @@ ASCKIT_CHECK_ABI(asckit_q4_multi_params_t);
 ASCKIT_CHECK_ABI(asckit_q4_id_params_t);
 ASCKIT_CHECK_ABI(asckit_ssm_conv_params_t);
 ASCKIT_CHECK_ABI(asckit_gdn_params_t);
+ASCKIT_CHECK_ABI(asckit_gdn_replay_params_t);
 ASCKIT_CHECK_ABI(asckit_ewise_params_t);
 ASCKIT_CHECK_ABI(asckit_act_params_t);
 ASCKIT_CHECK_ABI(asckit_norm_params_t);

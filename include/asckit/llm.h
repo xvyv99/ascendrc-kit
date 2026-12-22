@@ -166,6 +166,37 @@ ASCKIT_API asckit_status_t asckit_llm_gated_delta_net_f32(asckit_ctx_t ctx,
                                                           float*       out_attn,
                                                           float*       out_state);
 
+/* Gated DeltaNet / KDA with recurrent replay (ggml_gated_delta_net_ext, FP32).
+ * Replays n_rep[seq] pending tokens from (pend_k, pend_v, pend_gb) before running the new tokens.
+ * When keep != 0, out_state receives the committed state right after replay; otherwise final state.
+ */
+ASCKIT_API asckit_status_t asckit_llm_gated_delta_net_replay_f32(asckit_ctx_t   ctx,
+                                                                 int64_t        S_v,
+                                                                 int64_t        H_q,
+                                                                 int64_t        H_k,
+                                                                 int64_t        H_v,
+                                                                 int64_t        n_tokens,
+                                                                 int64_t        n_seqs,
+                                                                 int64_t        rq3,
+                                                                 int64_t        rk3,
+                                                                 int32_t        g_is_vec,
+                                                                 int64_t        K_snap,
+                                                                 int64_t        n_pend,
+                                                                 int32_t        keep,
+                                                                 float          scale,
+                                                                 const float*   q, int64_t q_nb1, int64_t q_nb2, int64_t q_nb3,
+                                                                 const float*   k, int64_t k_nb1, int64_t k_nb2, int64_t k_nb3,
+                                                                 const float*   v, int64_t v_nb1, int64_t v_nb2, int64_t v_nb3,
+                                                                 const float*   g, int64_t g_nb1, int64_t g_nb2, int64_t g_nb3,
+                                                                 const float*   beta, int64_t b_nb1, int64_t b_nb2, int64_t b_nb3,
+                                                                 const float*   state, int64_t state_seq_stride,
+                                                                 const float*   pend_k, int64_t pk_nb1, int64_t pk_nb2, int64_t pk_nb3,
+                                                                 const float*   pend_v, int64_t pv_nb1, int64_t pv_nb2, int64_t pv_nb3,
+                                                                 const float*   pend_gb, int64_t pgb_nb1, int64_t pgb_nb2, int64_t pgb_nb3,
+                                                                 const int32_t* n_rep,
+                                                                 float*         out_attn,
+                                                                 float*         out_state);
+
 /* DeepSeek-V4 / Qwen4 Hyper-Connection pre-mix (GGML_OP_DSV4_HC_PRE, FP32):
  *   x:       [n_embd, hc, n_tokens]
  *   weights: gated [n_embd, hc, n_tokens] (sigmoid) or ungated [hc, n_tokens]
@@ -217,6 +248,17 @@ ASCKIT_API asckit_status_t asckit_llm_moe_weighted_sum_f32(asckit_ctx_t ctx,
                                                            const float* experts,
                                                            const float* weights,
                                                            float*       dst);
+
+/* Batched N=1 dot-product across M tokens: dst[m, b] = sum_k w[k, b] * x[k, m, b].
+ * Supports F16 (is_f16=1) or F32 (is_f16=0) weights with K <= 64, M <= 64. */
+ASCKIT_API asckit_status_t asckit_llm_batched_dot_m_f32(asckit_ctx_t ctx,
+                                                        int64_t      K,
+                                                        int64_t      M,
+                                                        int64_t      batch,
+                                                        int32_t      is_f16,
+                                                        const void*  w,
+                                                        const float* x,
+                                                        float*       dst);
 
 /* Top-K sparse attention mask selection (GGML_OP_TOP_K_MASK, F16/F32, contiguous). */
 ASCKIT_API asckit_status_t asckit_llm_top_k_mask(asckit_ctx_t   ctx,

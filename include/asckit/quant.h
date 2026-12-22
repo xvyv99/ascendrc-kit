@@ -148,6 +148,54 @@ ASCKIT_API asckit_status_t asckit_quant_gemv_q6k_i8nz_s16(asckit_ctx_t      ctx,
                                                           const aclFloat16* B_scales_s16_nz,
                                                           float*            C_f32);
 
+/* M=1..16 weight-reuse Cube GEMMs (for MTP speculative verify M=2..4). */
+ASCKIT_API asckit_status_t asckit_quant_gemm_q8_i8nz_s256_m16(asckit_ctx_t      ctx,
+                                                              int64_t           M,
+                                                              int64_t           N,
+                                                              int64_t           K,
+                                                              const float*      A_f32,
+                                                              const int8_t*     B_qs_i8nz,
+                                                              const aclFloat16* B_scales_nz,
+                                                              float*            C_f32);
+
+ASCKIT_API asckit_status_t asckit_quant_gemm_q8_i8nz_k8192_m16(asckit_ctx_t      ctx,
+                                                               int64_t           M,
+                                                               int64_t           N,
+                                                               int64_t           K,
+                                                               const float*      A_f32,
+                                                               const int8_t*     B_qs_i8nz,
+                                                               const aclFloat16* B_scales_nz,
+                                                               float*            C_f32);
+
+ASCKIT_API asckit_status_t asckit_quant_gemm_q8_i8nz_k8192_m16_ldc(asckit_ctx_t      ctx,
+                                                                   int64_t           M,
+                                                                   int64_t           N,
+                                                                   int64_t           K,
+                                                                   int64_t           ldc,
+                                                                   const float*      A_f32,
+                                                                   const int8_t*     B_qs_i8nz,
+                                                                   const aclFloat16* B_scales_nz,
+                                                                   float*            C_f32);
+
+ASCKIT_API asckit_status_t asckit_quant_gemm_q8_planar_ldc(asckit_ctx_t      ctx,
+                                                           int64_t           M,
+                                                           int64_t           N,
+                                                           int64_t           K,
+                                                           int64_t           ldc,
+                                                           const float*      A_f32,
+                                                           const int8_t*     B_qs_i8,
+                                                           const aclFloat16* B_scales_f16,
+                                                           float*            C_f32);
+
+ASCKIT_API asckit_status_t asckit_quant_gemm_q6k_i8nz_s16_m16(asckit_ctx_t      ctx,
+                                                              int64_t           M,
+                                                              int64_t           N,
+                                                              int64_t           K,
+                                                              const float*      A_f32,
+                                                              const int8_t*     B_qs_i8nz,
+                                                              const aclFloat16* B_scales_s16_nz,
+                                                              float*            C_f32);
+
 ASCKIT_API asckit_status_t asckit_quant_dequant_q5k_i8nz_f16(asckit_ctx_t      ctx,
                                                              int64_t           N,
                                                              int64_t           K,

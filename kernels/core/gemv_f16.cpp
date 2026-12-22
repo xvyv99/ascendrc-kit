@@ -613,12 +613,13 @@ __aicore__ inline void gemv_f32_tiled(
     const AscendC::GlobalTensor<float>& gC,
     uint32_t M, uint32_t N, uint32_t K) {
     constexpr uint32_t kTileElems = RN * MAX_K;
+    constexpr uint32_t kMaxReuseM = (MAX_K <= 2048u) ? 4u : 1u;
     const uint32_t nTiles      = (N + RN - 1u) / RN;
     const uint32_t red_per_row = K / 8u;
 
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> bA, bB, bProd, bRed, bOut;
-    pipe.InitBuffer(bA,    MAX_K * sizeof(float));
+    pipe.InitBuffer(bA,    kMaxReuseM * MAX_K * sizeof(float));
     pipe.InitBuffer(bB,    2 * kTileElems * sizeof(float));
     pipe.InitBuffer(bProd, kTileElems * sizeof(float));
     pipe.InitBuffer(bRed,  (kTileElems / 8u) * sizeof(float));
@@ -639,9 +640,12 @@ __aicore__ inline void gemv_f32_tiled(
     AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1);
 
     uint32_t step = 0u;
-    for (uint32_t m = 0u; m < M; ++m) {
+    for (uint32_t m0 = 0u; m0 < M; m0 += kMaxReuseM) {
+        const uint32_t mc = (M - m0 < kMaxReuseM) ? (M - m0) : kMaxReuseM;
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
-        AscendC::DataCopy(ubA, gA[static_cast<uint64_t>(m) * K], K);
+        for (uint32_t mi = 0u; mi < mc; ++mi) {
+            AscendC::DataCopy(ubA[mi * MAX_K], gA[static_cast<uint64_t>(m0 + mi) * K], K);
+        }
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
 
@@ -669,49 +673,53 @@ __aicore__ inline void gemv_f32_tiled(
 
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(cev);
             auto ubB = cur ? ubB_1 : ubB_0;
-            for (uint32_t r = 0u; r < rows; ++r) {
-                AscendC::Mul(ubProd[r * K], ubB[r * K], ubA, K);
-            }
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(cev);
-            AscendC::PipeBarrier<PIPE_V>();
-
-            const uint32_t chunks = (rows * K) / 64u;
-            for (uint32_t c0 = 0u; c0 < chunks; c0 += 240u) {
-                const uint32_t cnt = (chunks - c0 < 240u) ? (chunks - c0) : 240u;
-                AscendC::BlockReduceSum(ubRed[c0 * 8u], ubProd[c0 * 64u],
-                                        static_cast<int32_t>(cnt), 64, 1, 1, 8);
-            }
-            AscendC::PipeBarrier<PIPE_V>();
-
-            const uint32_t obuf = step & 1u;
-            const event_t  oev  = obuf ? EVENT_ID1 : EVENT_ID0;
-            auto ubOut = obuf ? ubOut_1 : ubOut_0;
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(oev);
-
-            if (red_per_row <= 64u) {
-                AscendC::WholeReduceSum(ubOut, ubRed, static_cast<int32_t>(red_per_row),
-                                        static_cast<int32_t>(rows), 1, 1,
-                                        static_cast<int32_t>(red_per_row / 8u));
-            } else {
-                const uint32_t stride_blk = red_per_row / 8u;
+            for (uint32_t mi = 0u; mi < mc; ++mi) {
+                auto ubAm = ubA[mi * MAX_K];
                 for (uint32_t r = 0u; r < rows; ++r) {
-                    const uint32_t rb = r * red_per_row;
-                    for (uint32_t off = 64u; off < red_per_row; off += 64u) {
-                        const uint32_t cnt = (red_per_row - off < 64u) ? (red_per_row - off) : 64u;
-                        AscendC::Add(ubRed[rb], ubRed[rb], ubRed[rb + off], cnt);
-                        if (off + 64u < red_per_row) AscendC::PipeBarrier<PIPE_V>();
-                    }
+                    AscendC::Mul(ubProd[r * K], ubB[r * K], ubAm, K);
                 }
                 AscendC::PipeBarrier<PIPE_V>();
-                AscendC::WholeReduceSum(ubOut, ubRed, 64, static_cast<int32_t>(rows),
-                                        1, 1, static_cast<int32_t>(stride_blk));
+
+                const uint32_t chunks = (rows * K) / 64u;
+                for (uint32_t c0 = 0u; c0 < chunks; c0 += 240u) {
+                    const uint32_t cnt = (chunks - c0 < 240u) ? (chunks - c0) : 240u;
+                    AscendC::BlockReduceSum(ubRed[c0 * 8u], ubProd[c0 * 64u],
+                                            static_cast<int32_t>(cnt), 64, 1, 1, 8);
+                }
+                AscendC::PipeBarrier<PIPE_V>();
+
+                const uint32_t obuf = step & 1u;
+                const event_t  oev  = obuf ? EVENT_ID1 : EVENT_ID0;
+                auto ubOut = obuf ? ubOut_1 : ubOut_0;
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(oev);
+
+                if (red_per_row <= 64u) {
+                    AscendC::WholeReduceSum(ubOut, ubRed, static_cast<int32_t>(red_per_row),
+                                            static_cast<int32_t>(rows), 1, 1,
+                                            static_cast<int32_t>(red_per_row / 8u));
+                } else {
+                    const uint32_t stride_blk = red_per_row / 8u;
+                    for (uint32_t r = 0u; r < rows; ++r) {
+                        const uint32_t rb = r * red_per_row;
+                        for (uint32_t off = 64u; off < red_per_row; off += 64u) {
+                            const uint32_t cnt = (red_per_row - off < 64u) ? (red_per_row - off) : 64u;
+                            AscendC::Add(ubRed[rb], ubRed[rb], ubRed[rb + off], cnt);
+                            if (off + 64u < red_per_row) AscendC::PipeBarrier<PIPE_V>();
+                        }
+                    }
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::WholeReduceSum(ubOut, ubRed, 64, static_cast<int32_t>(rows),
+                                            1, 1, static_cast<int32_t>(stride_blk));
+                }
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(oev);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(oev);
+                AscendC::DataCopyExtParams outP{1, rows * static_cast<uint32_t>(sizeof(float)), 0, 0, 0};
+                AscendC::DataCopyPad(gC[static_cast<uint64_t>(m0 + mi) * N + n0], ubOut, outP);
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(oev);
+                ++step;
+                if (mi + 1u < mc) AscendC::PipeBarrier<PIPE_V>();
             }
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(oev);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(oev);
-            AscendC::DataCopyExtParams outP{1, rows * static_cast<uint32_t>(sizeof(float)), 0, 0, 0};
-            AscendC::DataCopyPad(gC[static_cast<uint64_t>(m) * N + n0], ubOut, outP);
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(oev);
-            ++step;
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(cev);
         }
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
     }

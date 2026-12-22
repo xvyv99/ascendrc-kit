@@ -56,6 +56,8 @@ extern "C" __global__ __aicore__ void asckit_k_dsv4_hc_pre_f32(asckit_dsv4_hc_pr
                     // sigmoid(w) = 1 / (1 + exp(-w)) via Newton-Raphson reciprocal (exact FP32!)
                     AscendC::Muls(ubW, ubW, -1.0f, en64);
                     AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Mins(ubW, ubW, 80.0f, en64);
+                    AscendC::PipeBarrier<PIPE_V>();
                     AscendC::Exp(ubW, ubW, en64);
                     AscendC::PipeBarrier<PIPE_V>();
                     AscendC::Adds(ubW, ubW, 1.0f, en64);
@@ -690,5 +692,87 @@ extern "C" __global__ __aicore__ void asckit_k_moe_weighted_sum_f32(asckit_moe_w
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Batched N=1 dot-product across M tokens (replaces thousands of GEMV launches
+//    on Qwen4 PLE depthwise conv: [K, 1, batch] x [K, M, batch] -> [1, M, batch]).
+//    Reuses asckit_moe_wsum_params_t:
+//      experts  = src1 [K, M, batch] f32
+//      weights  = src0 [K, 1, batch] f16 (reserved=1) or f32 (reserved=0)
+//      dst      = dst  [1, M, batch] f32
+//      E = K, n_exp = M, nt = batch, reserved = is_f16
+// ---------------------------------------------------------------------------
+extern "C" __global__ __aicore__ void asckit_k_batched_dot_m_f32(asckit_moe_wsum_params_t p) {
+    const uint32_t K = p.E, M = p.n_exp, B = p.nt;
+    const bool is_f16 = (p.reserved != 0u);
+    if (K == 0u || K > 64u || M == 0u || M > 64u || B == 0u) return;
+
+    constexpr uint32_t kBC = 256u;
+    AscendC::GlobalTensor<float> gX, gD, gWf;
+    AscendC::GlobalTensor<half>  gWh;
+    gX.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.experts)), static_cast<uint64_t>(B) * M * K);
+    gD.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.dst)),     static_cast<uint64_t>(B) * M);
+    if (is_f16) gWh.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(static_cast<uintptr_t>(p.weights)), static_cast<uint64_t>(B) * K);
+    else        gWf.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.weights)), static_cast<uint64_t>(B) * K);
+
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> bWh, bWf, bX, bOut;
+    pipe.InitBuffer(bWh,  kBC * 64u * sizeof(half));    // 32 KB
+    pipe.InitBuffer(bWf,  kBC * 64u * sizeof(float));   // 64 KB
+    pipe.InitBuffer(bX,   kBC * 64u * sizeof(float));   // 64 KB
+    pipe.InitBuffer(bOut, kBC * 64u * sizeof(float));   // 64 KB
+    auto ubWh  = bWh.Get<half>();
+    auto ubWf  = bWf.Get<float>();
+    auto ubX   = bX.Get<float>();
+    auto ubOut = bOut.Get<float>();
+    const AscendC::DataCopyPadExtParams<half>  nph{false, 0u, 0u, static_cast<half>(0)};
+    const AscendC::DataCopyPadExtParams<float> npf{false, 0u, 0u, 0.0f};
+    const uint32_t k_pad = ((K * 4u + 31u) & ~31u) / 4u;
+
+    for (uint32_t b0 = 0u; b0 < B; b0 += kBC) {
+        const uint32_t bn    = (B - b0 < kBC) ? (B - b0) : kBC;
+        const uint32_t w_cnt = bn * K;
+        const uint32_t w_p64 = (w_cnt + 63u) & ~63u;
+        if (is_f16) {
+            AscendC::DataCopyPad(ubWh, gWh[static_cast<uint64_t>(b0) * K],
+                                 AscendC::DataCopyExtParams{1u, w_cnt * 2u, 0u, 0u, 0u}, nph);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            AscendC::Cast(ubWf, ubWh, AscendC::RoundMode::CAST_NONE, w_p64);
+        } else {
+            AscendC::DataCopyPad(ubWf, gWf[static_cast<uint64_t>(b0) * K],
+                                 AscendC::DataCopyExtParams{1u, w_cnt * 4u, 0u, 0u, 0u}, npf);
+        }
+        AscendC::PipeBarrier<PIPE_ALL>();
+
+        const uint32_t row_gap = (M - 1u) * K * 4u;
+        for (uint32_t m = 0u; m < M; ++m) {
+            AscendC::DataCopyPad(ubX, gX[(static_cast<uint64_t>(b0) * M + m) * K],
+                                 AscendC::DataCopyExtParams{static_cast<uint16_t>(bn), K * 4u, row_gap, 0u, 0u}, npf);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            if (k_pad == K) {
+                AscendC::Mul(ubX, ubX, ubWf, w_p64);
+                AscendC::PipeBarrier<PIPE_ALL>();
+                for (uint32_t i = 0u; i < bn; ++i) {
+                    float acc = 0.0f;
+                    const uint32_t base = i * K;
+                    for (uint32_t k = 0u; k < K; ++k) acc += ubX.GetValue(base + k);
+                    ubOut.SetValue(i * M + m, acc);
+                }
+            } else {
+                for (uint32_t i = 0u; i < bn; ++i) {
+                    float acc = 0.0f;
+                    const uint32_t xb = i * k_pad;
+                    const uint32_t wb = i * K;
+                    for (uint32_t k = 0u; k < K; ++k) acc += ubX.GetValue(xb + k) * ubWf.GetValue(wb + k);
+                    ubOut.SetValue(i * M + m, acc);
+                }
+            }
+            AscendC::PipeBarrier<PIPE_ALL>();
+        }
+        AscendC::DataCopyPad(gD[static_cast<uint64_t>(b0) * M], ubOut,
+                             AscendC::DataCopyExtParams{1u, bn * M * 4u, 0u, 0u, 0u});
+        AscendC::PipeBarrier<PIPE_ALL>();
     }
 }

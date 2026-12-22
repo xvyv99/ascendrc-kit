@@ -548,9 +548,9 @@ ASCKIT_API asckit_status_t asckit_ggml_gemv_kquant_planar_f32(asckit_ctx_t      
     if (M == 0 || N == 0 || K == 0) return ASCKIT_OK;
 
 #ifdef ASCKIT_HAS_ARM_SDOT_FP16
-    // Zero-copy heterogeneous CPU (3 pinned ARMv8.2 SDOT cores) + NPU co-execution for M == 1!
+    // Zero-copy heterogeneous CPU (3 pinned ARMv8.2 SDOT cores) + NPU co-execution for M=1..8!
     // Keeps core 3 free for NPU driver/OS interrupts; aligns split to 16 floats (64B cache line).
-    if (M == 1 && N >= 512 && (N * K) >= (512LL * 1024LL) && HybridPool::enabled()) {
+    if (M >= 1 && M <= 8 && N >= 512 && (N * K) >= (512LL * 1024LL) && HybridPool::enabled()) {
         double frac = 0.72;
         if (kind == ASCKIT_KQUANT_Q6_K) {
             frac = HybridPool::env_frac("ASCKIT_HYBRID_Q6_FRAC", (N > 16384) ? 0.60 : 0.65);
@@ -564,24 +564,30 @@ ASCKIT_API asckit_status_t asckit_ggml_gemv_kquant_planar_f32(asckit_ctx_t      
             asckit_status_t st = asckit_ctx_sync(ctx);
             if (st != ASCKIT_OK) return st;
 
-            asckit_kquant_planar_params_t p{};
-            p.A    = dev_addr(A_f32);
-            p.qs   = dev_addr(qs);
-            p.qh   = dev_addr(qh);
-            p.sc   = dev_addr(sc);
-            p.mn   = dev_addr(mn);
-            p.d    = dev_addr(d);
-            p.ndm  = dev_addr(ndm);
-            p.C    = dev_addr(C_f32);
-            p.M    = 1u;
-            p.N    = static_cast<uint32_t>(n_npu);
-            p.K    = static_cast<uint32_t>(K);
-            p.kind = static_cast<uint32_t>(kind);
-            st = launch_bundle(ctx, "kquant_planar", "asckit_k_gemv_kquant_planar_f32", &p, sizeof(p));
-            if (st != ASCKIT_OK) return st;
+            for (int64_t m = 0; m < M; ++m) {
+                const float* a_row = A_f32 + m * K;
+                float*       c_row = C_f32 + m * N;
+                asckit_kquant_planar_params_t p{};
+                p.A    = dev_addr(a_row);
+                p.qs   = dev_addr(qs);
+                p.qh   = dev_addr(qh);
+                p.sc   = dev_addr(sc);
+                p.mn   = dev_addr(mn);
+                p.d    = dev_addr(d);
+                p.ndm  = dev_addr(ndm);
+                p.C    = dev_addr(c_row);
+                p.M    = 1u;
+                p.N    = static_cast<uint32_t>(n_npu);
+                p.K    = static_cast<uint32_t>(K);
+                p.kind = static_cast<uint32_t>(kind);
+                st = launch_bundle(ctx, "kquant_planar", "asckit_k_gemv_kquant_planar_f32", &p, sizeof(p));
+                if (st != ASCKIT_OK) return st;
 
-            run_hybrid_cpu_rows(kind, n_npu, N, K, A_f32, qs, qh, sc, mn, d, ndm, C_f32);
-            return asckit_ctx_sync(ctx);
+                run_hybrid_cpu_rows(kind, n_npu, N, K, a_row, qs, qh, sc, mn, d, ndm, c_row);
+                st = asckit_ctx_sync(ctx);
+                if (st != ASCKIT_OK) return st;
+            }
+            return ASCKIT_OK;
         }
     }
 #endif
@@ -636,8 +642,9 @@ ASCKIT_API asckit_status_t asckit_ggml_mul_mat_id_kquant_planar_f32(asckit_ctx_t
     if (N == 0 || K == 0 || n_used == 0 || n_tokens == 0) return ASCKIT_OK;
 
 #ifdef ASCKIT_HAS_ARM_SDOT_FP16
-    // Zero-copy hybrid MoE MUL_MAT_ID (Qwen4-35B-A3B!): accelerates every active expert row split!
-    if (n_tokens == 1 && N >= 512 && (N * K) >= (512LL * 1024LL) && HybridPool::enabled()) {
+    // Zero-copy hybrid MoE MUL_MAT_ID (Qwen4-35B-A3B!): accelerates every active expert row split
+    // for both decode (n_tokens=1) and MTP verify (n_tokens=2..8)!
+    if (n_tokens >= 1 && n_tokens <= 8 && N >= 512 && (N * K) >= (512LL * 1024LL) && HybridPool::enabled()) {
         double frac = (kind == ASCKIT_KQUANT_Q6_K)
             ? HybridPool::env_frac("ASCKIT_HYBRID_Q6_FRAC", 0.65)
             : HybridPool::env_frac("ASCKIT_HYBRID_Q4_FRAC", 0.72);
@@ -646,14 +653,17 @@ ASCKIT_API asckit_status_t asckit_ggml_mul_mat_id_kquant_planar_f32(asckit_ctx_t
             asckit_status_t st = asckit_ctx_sync(ctx);
             if (st != ASCKIT_OK) return st;
 
-            for (int64_t slot = 0; slot < n_used; ++slot) {
-                const int32_t eid = ids[slot];
-                float* c_row = C_f32 + slot * N;
+            const int64_t total_jobs = n_tokens * n_used;
+            for (int64_t job = 0; job < total_jobs; ++job) {
+                const int64_t t    = job / n_used;
+                const int64_t slot = job % n_used;
+                const int32_t eid  = ids[job];
+                float* c_row = C_f32 + job * N;
                 if (eid < 0 || eid >= n_expert) {
                     std::memset(c_row, 0, static_cast<size_t>(N) * sizeof(float));
                     continue;
                 }
-                const float* a_row = A_f32 + ((n_b == 1) ? 0 : slot) * K;
+                const float* a_row = A_f32 + (t * n_b + ((n_b == 1) ? 0 : slot)) * K;
                 const uint8_t*    qs  = qs_base + static_cast<uint64_t>(eid) * qs_stride;
                 const uint8_t*    qh  = qh_base ? (qh_base + static_cast<uint64_t>(eid) * qh_stride) : nullptr;
                 const int8_t*     sc  = sc_base + static_cast<uint64_t>(eid) * sc_stride;

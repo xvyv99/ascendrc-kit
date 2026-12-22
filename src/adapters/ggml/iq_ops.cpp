@@ -34,10 +34,16 @@ asckit_status_t ensure_iq_luts(const uint32_t** out_iq3, const int8_t** out_iq4)
     }
     if (c.iq4_nl == nullptr) {
         void* p = nullptr;
-        asckit_status_t st = asckit_malloc(32u, 128u, &p);
+        asckit_status_t st = asckit_malloc(256u * sizeof(uint16_t), 128u, &p);
         if (st != ASCKIT_OK) return st;
-        std::memset(p, 0, 32u);
-        std::memcpy(p, asckit::ggml_iq::kIq4NlValues, 16u);
+        auto* pair_lut = static_cast<uint16_t*>(p);
+        for (uint32_t hi = 0u; hi < 16u; ++hi) {
+            for (uint32_t lo = 0u; lo < 16u; ++lo) {
+                const uint16_t v0 = static_cast<uint8_t>(asckit::ggml_iq::kIq4NlValues[lo]);
+                const uint16_t v1 = static_cast<uint8_t>(asckit::ggml_iq::kIq4NlValues[hi]);
+                pair_lut[(hi << 4u) | lo] = static_cast<uint16_t>(v0 | (v1 << 8u));
+            }
+        }
         c.iq4_nl = static_cast<int8_t*>(p);
     }
     if (out_iq3) *out_iq3 = c.iq3_grid;
@@ -347,11 +353,11 @@ ASCKIT_API asckit_status_t asckit_ggml_pack_iq4_xs_compact(int64_t     N,
                 }
                 for (size_t bp = 0; bp < 8u; ++bp) {
                     uint16_t* dst_grp = qs_half + bp * 2048u + rg * 128u;
-                    for (size_t rlo = 0; rlo < 4u; ++rlo) {
-                        for (size_t col = 0; col < 32u; ++col) {
-                            dst_grp[rlo * 32u + col] = static_cast<uint16_t>(
-                                static_cast<uint16_t>(pair_buf[bp][rlo][col]) |
-                                (static_cast<uint16_t>(pair_buf[bp][rlo + 4u][col]) << 8u));
+                    for (size_t rr = 0; rr < 8u; ++rr) {
+                        for (size_t c = 0; c < 16u; ++c) {
+                            dst_grp[rr * 16u + c] = static_cast<uint16_t>(
+                                static_cast<uint16_t>(pair_buf[bp][rr][2u * c]) |
+                                (static_cast<uint16_t>(pair_buf[bp][rr][2u * c + 1u]) << 8u));
                         }
                     }
                 }
@@ -655,6 +661,28 @@ ASCKIT_API asckit_status_t asckit_ggml_gemv_q5k_compact(asckit_ctx_t      ctx,
     p.B_mins = dev_addr(B_mins); p.C = dev_addr(C_f32);
     p.M = 1u; p.N = static_cast<uint32_t>(N); p.K = static_cast<uint32_t>(K);
     return launch_bundle(ctx, "gemv_kq_compact", "asckit_k_gemv_q5k_compact", &p, sizeof(p));
+}
+
+ASCKIT_API asckit_status_t asckit_ggml_gemm_q5k_compact_m16(asckit_ctx_t      ctx,
+                                                            int64_t           M,
+                                                            int64_t           N,
+                                                            int64_t           K,
+                                                            const float*      A_f32,
+                                                            const uint8_t*    B_qs,
+                                                            const aclFloat16* B_scales,
+                                                            const aclFloat16* B_mins,
+                                                            float*            C_f32) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (!A_f32 || !B_qs || !B_scales || !B_mins || !C_f32 ||
+        M <= 0 || M > 16 || N <= 0 || (N % 128) != 0 || K <= 0 || (K % 512) != 0 || K > 4096) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_ggml_gemm_q5k_compact_m16: invalid arg");
+    }
+    asckit_quant_affine_params_t p{};
+    p.A = dev_addr(A_f32); p.B_qs = dev_addr(B_qs); p.B_scales = dev_addr(B_scales);
+    p.B_mins = dev_addr(B_mins); p.C = dev_addr(C_f32);
+    p.M = static_cast<uint32_t>(M); p.N = static_cast<uint32_t>(N); p.K = static_cast<uint32_t>(K);
+    return launch_bundle(ctx, "gemm_mtp_m16", "asckit_k_gemm_q5k_compact_m16", &p, sizeof(p));
 }
 
 ASCKIT_API asckit_status_t asckit_ggml_gemv_q6k_compact(asckit_ctx_t      ctx,

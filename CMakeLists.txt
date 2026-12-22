@@ -205,6 +205,17 @@ asckit_add_kernel(
 )
 
 asckit_add_kernel(
+    NAME gemm_mtp_m16
+    NO_AUTO_SYNC
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/quant/gemm_mtp_m16.cpp"
+    ENTRIES
+        asckit_k_gemm_q8_0_i8nz_s256_m16
+        asckit_k_gemm_q8_0_i8nz_k8192_m16
+        asckit_k_gemm_q6k_i8nz_s16_m16
+        asckit_k_gemm_q5k_compact_m16
+)
+
+asckit_add_kernel(
     NAME gemm_quant_f16
     NO_AUTO_SYNC
     SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/quant/gemm_quant_f16.cpp"
@@ -258,6 +269,7 @@ asckit_add_kernel(
     SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/llm/gated_delta_net.cpp"
     ENTRIES
         asckit_k_gated_delta_net_f32
+        asckit_k_gated_delta_net_replay_f32
 )
 
 asckit_add_kernel(
@@ -267,6 +279,7 @@ asckit_add_kernel(
         asckit_k_dsv4_hc_pre_f32
         asckit_k_dsv4_hc_post_f32
         asckit_k_moe_weighted_sum_f32
+        asckit_k_batched_dot_m_f32
         asckit_k_top_k_mask_f16
         asckit_k_top_k_mask_f32
         asckit_k_lightning_indexer_f32

@@ -406,6 +406,99 @@ ASCKIT_API asckit_status_t asckit_llm_gated_delta_net_f32(asckit_ctx_t ctx,
     return launch_bundle(ctx, "gated_delta_net", "asckit_k_gated_delta_net_f32", &p, sizeof(p));
 }
 
+ASCKIT_API asckit_status_t asckit_llm_gated_delta_net_replay_f32(asckit_ctx_t   ctx,
+                                                                 int64_t        S_v,
+                                                                 int64_t        H_q,
+                                                                 int64_t        H_k,
+                                                                 int64_t        H_v,
+                                                                 int64_t        n_tokens,
+                                                                 int64_t        n_seqs,
+                                                                 int64_t        rq3,
+                                                                 int64_t        rk3,
+                                                                 int32_t        g_is_vec,
+                                                                 int64_t        K_snap,
+                                                                 int64_t        n_pend,
+                                                                 int32_t        keep,
+                                                                 float          scale,
+                                                                 const float*   q, int64_t q_nb1, int64_t q_nb2, int64_t q_nb3,
+                                                                 const float*   k, int64_t k_nb1, int64_t k_nb2, int64_t k_nb3,
+                                                                 const float*   v, int64_t v_nb1, int64_t v_nb2, int64_t v_nb3,
+                                                                 const float*   g, int64_t g_nb1, int64_t g_nb2, int64_t g_nb3,
+                                                                 const float*   beta, int64_t b_nb1, int64_t b_nb2, int64_t b_nb3,
+                                                                 const float*   state, int64_t state_seq_stride,
+                                                                 const float*   pend_k, int64_t pk_nb1, int64_t pk_nb2, int64_t pk_nb3,
+                                                                 const float*   pend_v, int64_t pv_nb1, int64_t pv_nb2, int64_t pv_nb3,
+                                                                 const float*   pend_gb, int64_t pgb_nb1, int64_t pgb_nb2, int64_t pgb_nb3,
+                                                                 const int32_t* n_rep,
+                                                                 float*         out_attn,
+                                                                 float*         out_state) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (q == nullptr || k == nullptr || v == nullptr || g == nullptr || beta == nullptr ||
+        state == nullptr || pend_k == nullptr || pend_v == nullptr || pend_gb == nullptr ||
+        n_rep == nullptr || out_attn == nullptr || out_state == nullptr ||
+        S_v <= 0 || S_v > 128 || H_q <= 0 || H_k <= 0 || H_v <= 0 ||
+        n_tokens <= 0 || n_seqs <= 0 || rq3 <= 0 || rk3 <= 0 || K_snap <= 0 ||
+        n_pend < 0 || (keep != 0 && K_snap != 1) ||
+        (H_v % H_q) != 0 || (H_v % H_k) != 0) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_llm_gated_delta_net_replay_f32: invalid argument");
+    }
+
+    asckit_gdn_replay_params_t rp{};
+    auto& p            = rp.base;
+    p.q                = dev_addr(q);
+    p.k                = dev_addr(k);
+    p.v                = dev_addr(v);
+    p.g                = dev_addr(g);
+    p.beta             = dev_addr(beta);
+    p.state            = dev_addr(state);
+    p.out_attn         = dev_addr(out_attn);
+    p.out_state        = dev_addr(out_state);
+    p.S_v              = static_cast<uint32_t>(S_v);
+    p.H_q              = static_cast<uint32_t>(H_q);
+    p.H_k              = static_cast<uint32_t>(H_k);
+    p.H_v              = static_cast<uint32_t>(H_v);
+    p.n_tokens         = static_cast<uint32_t>(n_tokens);
+    p.n_seqs           = static_cast<uint32_t>(n_seqs);
+    p.rq3              = static_cast<uint32_t>(rq3);
+    p.rk3              = static_cast<uint32_t>(rk3);
+    p.g_is_vec         = g_is_vec ? 1u : 0u;
+    p.K_snap           = static_cast<uint32_t>(K_snap);
+    p.scale            = scale;
+    p.q_nb1            = static_cast<uint64_t>(q_nb1);
+    p.q_nb2            = static_cast<uint64_t>(q_nb2);
+    p.q_nb3            = static_cast<uint64_t>(q_nb3);
+    p.k_nb1            = static_cast<uint64_t>(k_nb1);
+    p.k_nb2            = static_cast<uint64_t>(k_nb2);
+    p.k_nb3            = static_cast<uint64_t>(k_nb3);
+    p.v_nb1            = static_cast<uint64_t>(v_nb1);
+    p.v_nb2            = static_cast<uint64_t>(v_nb2);
+    p.v_nb3            = static_cast<uint64_t>(v_nb3);
+    p.g_nb1            = static_cast<uint64_t>(g_nb1);
+    p.g_nb2            = static_cast<uint64_t>(g_nb2);
+    p.g_nb3            = static_cast<uint64_t>(g_nb3);
+    p.b_nb1            = static_cast<uint64_t>(b_nb1);
+    p.b_nb2            = static_cast<uint64_t>(b_nb2);
+    p.b_nb3            = static_cast<uint64_t>(b_nb3);
+    p.state_seq_stride = static_cast<uint64_t>(state_seq_stride);
+    rp.pend_k          = dev_addr(pend_k);
+    rp.pend_v          = dev_addr(pend_v);
+    rp.pend_gb         = dev_addr(pend_gb);
+    rp.n_rep           = dev_addr(n_rep);
+    rp.n_pend          = static_cast<uint32_t>(n_pend);
+    rp.keep            = keep ? 1u : 0u;
+    rp.pk_nb1          = static_cast<uint64_t>(pk_nb1);
+    rp.pk_nb2          = static_cast<uint64_t>(pk_nb2);
+    rp.pk_nb3          = static_cast<uint64_t>(pk_nb3);
+    rp.pv_nb1          = static_cast<uint64_t>(pv_nb1);
+    rp.pv_nb2          = static_cast<uint64_t>(pv_nb2);
+    rp.pv_nb3          = static_cast<uint64_t>(pv_nb3);
+    rp.pgb_nb1         = static_cast<uint64_t>(pgb_nb1);
+    rp.pgb_nb2         = static_cast<uint64_t>(pgb_nb2);
+    rp.pgb_nb3         = static_cast<uint64_t>(pgb_nb3);
+    return launch_bundle(ctx, "gated_delta_net", "asckit_k_gated_delta_net_replay_f32", &rp, sizeof(rp));
+}
+
 ASCKIT_API asckit_status_t asckit_llm_dsv4_hc_pre_f32(asckit_ctx_t ctx,
                                                       int64_t      n_embd,
                                                       int64_t      hc,
@@ -516,6 +609,31 @@ ASCKIT_API asckit_status_t asckit_llm_moe_weighted_sum_f32(asckit_ctx_t ctx,
     p.n_exp   = static_cast<uint32_t>(n_exp);
     p.nt      = static_cast<uint32_t>(n_tokens);
     return launch_bundle(ctx, "qwen4_ops", "asckit_k_moe_weighted_sum_f32", &p, sizeof(p));
+}
+
+ASCKIT_API asckit_status_t asckit_llm_batched_dot_m_f32(asckit_ctx_t ctx,
+                                                        int64_t      K,
+                                                        int64_t      M,
+                                                        int64_t      batch,
+                                                        int32_t      is_f16,
+                                                        const void*  w,
+                                                        const float* x,
+                                                        float*       dst) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (w == nullptr || x == nullptr || dst == nullptr ||
+        K <= 0 || K > 64 || M <= 0 || M > 64 || !fits_u32(batch) || batch <= 0) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_llm_batched_dot_m_f32: invalid argument");
+    }
+    asckit_moe_wsum_params_t p{};
+    p.experts  = dev_addr(x);
+    p.weights  = dev_addr(w);
+    p.dst      = dev_addr(dst);
+    p.E        = static_cast<uint32_t>(K);
+    p.n_exp    = static_cast<uint32_t>(M);
+    p.nt       = static_cast<uint32_t>(batch);
+    p.reserved = is_f16 ? 1u : 0u;
+    return launch_bundle(ctx, "qwen4_ops", "asckit_k_batched_dot_m_f32", &p, sizeof(p));
 }
 
 ASCKIT_API asckit_status_t asckit_llm_top_k_mask(asckit_ctx_t   ctx,

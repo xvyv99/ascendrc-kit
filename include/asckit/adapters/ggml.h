@@ -326,6 +326,16 @@ ASCKIT_API asckit_status_t asckit_ggml_gemv_q5k_compact(asckit_ctx_t      ctx,
                                                         const aclFloat16* B_mins,
                                                         float*            C_f32);
 
+ASCKIT_API asckit_status_t asckit_ggml_gemm_q5k_compact_m16(asckit_ctx_t      ctx,
+                                                            int64_t           M,
+                                                            int64_t           N,
+                                                            int64_t           K,
+                                                            const float*      A_f32,
+                                                            const uint8_t*    B_qs,
+                                                            const aclFloat16* B_scales,
+                                                            const aclFloat16* B_mins,
+                                                            float*            C_f32);
+
 ASCKIT_API asckit_status_t asckit_ggml_gemv_q6k_compact(asckit_ctx_t      ctx,
                                                         int64_t           N,
                                                         int64_t           K,
