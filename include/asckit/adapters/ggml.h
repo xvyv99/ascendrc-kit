@@ -58,6 +58,154 @@ ASCKIT_API asckit_status_t asckit_ggml_get_rows_q8_planar(asckit_ctx_t      ctx,
                                                           int64_t           n_idx,
                                                           float*            dst_f32);
 
+/* K-quant super-block formats (QK_K = 256), operating directly on raw GGUF bytes. */
+typedef enum asckit_kquant_kind {
+    ASCKIT_KQUANT_Q4_K = 0,  /* block_q4_K: 144 bytes */
+    ASCKIT_KQUANT_Q5_K = 1,  /* block_q5_K: 176 bytes */
+    ASCKIT_KQUANT_Q6_K = 2,  /* block_q6_K: 210 bytes */
+} asckit_kquant_kind_t;
+
+/* Dequantize raw ggml K-quant matrix [N, K] -> FP16 [N, K] (K % 256 == 0). */
+ASCKIT_API asckit_status_t asckit_ggml_dequant_kquant_f16(asckit_ctx_t         ctx,
+                                                          asckit_kquant_kind_t kind,
+                                                          int64_t              N,
+                                                          int64_t              K,
+                                                          const void*          src_kquant,
+                                                          aclFloat16*          dst_f16);
+
+/* Fused raw ggml K-quant GEMV: C[M, N] = A[M, K] * dequant(B[N, K])^T (K % 256 == 0). */
+ASCKIT_API asckit_status_t asckit_ggml_gemv_kquant_f32(asckit_ctx_t         ctx,
+                                                       asckit_kquant_kind_t kind,
+                                                       int64_t              M,
+                                                       int64_t              N,
+                                                       int64_t              K,
+                                                       const float*         A_f32,
+                                                       const void*          B_kquant,
+                                                       float*               C_f32);
+
+/* MoE indexed raw ggml K-quant GEMV (supports -1 skip sentinel & repeated expert ids).
+ *   A_f32:  [n_tokens, n_b, K] (n_b == 1 for shared A, or n_b == n_used)
+ *   B_base: n_expert slices spaced by b_stride_bytes
+ *   ids:    int32 [n_tokens, n_used]
+ *   C_f32:  [n_tokens, n_used, N] */
+ASCKIT_API asckit_status_t asckit_ggml_mul_mat_id_kquant_f32(asckit_ctx_t         ctx,
+                                                             asckit_kquant_kind_t kind,
+                                                             int64_t              N,
+                                                             int64_t              K,
+                                                             int64_t              n_expert,
+                                                             int64_t              n_used,
+                                                             int64_t              n_b,
+                                                             int64_t              n_tokens,
+                                                             const float*         A_f32,
+                                                             const void*          B_base,
+                                                             uint64_t             b_stride_bytes,
+                                                             const int32_t*       ids,
+                                                             float*               C_f32);
+
+/* Gather & dequantize raw ggml K-quant rows -> FP32 dst[n_idx, cols] (cols % 256 == 0). */
+ASCKIT_API asckit_status_t asckit_ggml_get_rows_kquant_f32(asckit_ctx_t         ctx,
+                                                           asckit_kquant_kind_t kind,
+                                                           const void*          src_kquant,
+                                                           int64_t              src_rows,
+                                                           int64_t              cols,
+                                                           const void*          idx,
+                                                           aclDataType          idx_dtype,
+                                                           int64_t              n_idx,
+                                                           float*               dst_f32);
+
+/* --------------------------------------------------------------------------
+ * Planar SOA K-quant layout (32B-aligned 1D planes, zero DataCopyPad at runtime):
+ *   Q4_K (148 B/blk, +2.7%): qs[nb*128], sc[nb*8], mn[nb*8], d[nb*2], ndm[nb*2]
+ *   Q5_K (180 B/blk, +2.2%): qs[nb*128], qh[nb*32], sc[nb*8], mn[nb*8], d[nb*2], ndm[nb*2]
+ *   Q6_K (210 B/blk, +0.0%): ql[nb*128], qh[nb*64], sc[nb*16], d[nb*2]
+ * -------------------------------------------------------------------------- */
+ASCKIT_API asckit_status_t asckit_ggml_pack_kquant_planar(asckit_kquant_kind_t kind,
+                                                          int64_t              N,
+                                                          int64_t              K,
+                                                          const void*          src_ggml_kquant,
+                                                          uint8_t*             dst_qs,
+                                                          uint8_t*             dst_qh,
+                                                          int8_t*              dst_sc,
+                                                          int8_t*              dst_mn,
+                                                          aclFloat16*          dst_d,
+                                                          aclFloat16*          dst_ndm);
+
+ASCKIT_API asckit_status_t asckit_ggml_unpack_kquant_planar(asckit_kquant_kind_t kind,
+                                                            int64_t              N,
+                                                            int64_t              K,
+                                                            const uint8_t*       src_qs,
+                                                            const uint8_t*       src_qh,
+                                                            const int8_t*        src_sc,
+                                                            const int8_t*        src_mn,
+                                                            const aclFloat16*    src_d,
+                                                            const aclFloat16*    src_ndm,
+                                                            void*                dst_ggml_kquant);
+
+ASCKIT_API asckit_status_t asckit_ggml_dequant_kquant_planar_f16(asckit_ctx_t         ctx,
+                                                                 asckit_kquant_kind_t kind,
+                                                                 int64_t              N,
+                                                                 int64_t              K,
+                                                                 const uint8_t*       qs,
+                                                                 const uint8_t*       qh,
+                                                                 const int8_t*        sc,
+                                                                 const int8_t*        mn,
+                                                                 const aclFloat16*    d,
+                                                                 const aclFloat16*    ndm,
+                                                                 aclFloat16*          dst_f16);
+
+ASCKIT_API asckit_status_t asckit_ggml_gemv_kquant_planar_f32(asckit_ctx_t         ctx,
+                                                              asckit_kquant_kind_t kind,
+                                                              int64_t              M,
+                                                              int64_t              N,
+                                                              int64_t              K,
+                                                              const float*         A_f32,
+                                                              const uint8_t*       qs,
+                                                              const uint8_t*       qh,
+                                                              const int8_t*        sc,
+                                                              const int8_t*        mn,
+                                                              const aclFloat16*    d,
+                                                              const aclFloat16*    ndm,
+                                                              float*               C_f32);
+
+ASCKIT_API asckit_status_t asckit_ggml_mul_mat_id_kquant_planar_f32(asckit_ctx_t         ctx,
+                                                                    asckit_kquant_kind_t kind,
+                                                                    int64_t              N,
+                                                                    int64_t              K,
+                                                                    int64_t              n_expert,
+                                                                    int64_t              n_used,
+                                                                    int64_t              n_b,
+                                                                    int64_t              n_tokens,
+                                                                    const float*         A_f32,
+                                                                    const uint8_t*       qs_base,
+                                                                    uint64_t             qs_stride,
+                                                                    const uint8_t*       qh_base,
+                                                                    uint64_t             qh_stride,
+                                                                    const int8_t*        sc_base,
+                                                                    uint64_t             sc_stride,
+                                                                    const int8_t*        mn_base,
+                                                                    uint64_t             mn_stride,
+                                                                    const aclFloat16*    d_base,
+                                                                    uint64_t             d_stride_bytes,
+                                                                    const aclFloat16*    ndm_base,
+                                                                    uint64_t             ndm_stride_bytes,
+                                                                    const int32_t*       ids,
+                                                                    float*               C_f32);
+
+ASCKIT_API asckit_status_t asckit_ggml_get_rows_kquant_planar_f32(asckit_ctx_t         ctx,
+                                                                  asckit_kquant_kind_t kind,
+                                                                  const uint8_t*       qs,
+                                                                  const uint8_t*       qh,
+                                                                  const int8_t*        sc,
+                                                                  const int8_t*        mn,
+                                                                  const aclFloat16*    d,
+                                                                  const aclFloat16*    ndm,
+                                                                  int64_t              src_rows,
+                                                                  int64_t              cols,
+                                                                  const void*          idx,
+                                                                  aclDataType          idx_dtype,
+                                                                  int64_t              n_idx,
+                                                                  float*               dst_f32);
+
 #ifdef __cplusplus
 }  /* extern "C" */
 #endif

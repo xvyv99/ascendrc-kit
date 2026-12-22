@@ -352,4 +352,148 @@ ASCKIT_API asckit_status_t asckit_llm_gated_delta_net_f32(asckit_ctx_t ctx,
     return launch_bundle(ctx, "gated_delta_net", "asckit_k_gated_delta_net_f32", &p, sizeof(p));
 }
 
+ASCKIT_API asckit_status_t asckit_llm_dsv4_hc_pre_f32(asckit_ctx_t ctx,
+                                                      int64_t      n_embd,
+                                                      int64_t      hc,
+                                                      int64_t      n_tokens,
+                                                      float        scale,
+                                                      int32_t      gated,
+                                                      const float* x,
+                                                      const float* weights,
+                                                      float*       dst) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (x == nullptr || weights == nullptr || dst == nullptr ||
+        !fits_u32(n_embd) || !fits_u32(hc) || !fits_u32(n_tokens) ||
+        n_embd <= 0 || hc <= 0 || n_tokens <= 0) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_llm_dsv4_hc_pre_f32: invalid argument");
+    }
+    asckit_dsv4_hc_pre_params_t p{};
+    p.x        = dev_addr(x);
+    p.w        = dev_addr(weights);
+    p.dst      = dev_addr(dst);
+    p.n_embd   = static_cast<uint32_t>(n_embd);
+    p.hc       = static_cast<uint32_t>(hc);
+    p.n_tokens = static_cast<uint32_t>(n_tokens);
+    p.gated    = gated ? 1u : 0u;
+    p.scale    = scale;
+    return launch_bundle(ctx, "qwen4_ops", "asckit_k_dsv4_hc_pre_f32", &p, sizeof(p));
+}
+
+ASCKIT_API asckit_status_t asckit_llm_dsv4_hc_post_f32(asckit_ctx_t ctx,
+                                                       int64_t      n_embd,
+                                                       int64_t      hc,
+                                                       int64_t      n_tokens,
+                                                       const float* x,
+                                                       const float* residual,
+                                                       const float* post,
+                                                       const float* comb,
+                                                       float*       dst) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (x == nullptr || residual == nullptr || post == nullptr || dst == nullptr ||
+        !fits_u32(n_embd) || !fits_u32(hc) || !fits_u32(n_tokens) ||
+        n_embd <= 0 || hc <= 0 || n_tokens <= 0) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_llm_dsv4_hc_post_f32: invalid argument");
+    }
+    asckit_dsv4_hc_post_params_t p{};
+    p.x        = dev_addr(x);
+    p.residual = dev_addr(residual);
+    p.post     = dev_addr(post);
+    p.comb     = comb ? dev_addr(comb) : 0ull;
+    p.dst      = dev_addr(dst);
+    p.n_embd   = static_cast<uint32_t>(n_embd);
+    p.hc       = static_cast<uint32_t>(hc);
+    p.n_tokens = static_cast<uint32_t>(n_tokens);
+    p.has_comb = comb ? 1u : 0u;
+    return launch_bundle(ctx, "qwen4_ops", "asckit_k_dsv4_hc_post_f32", &p, sizeof(p));
+}
+
+ASCKIT_API asckit_status_t asckit_llm_top_k_mask(asckit_ctx_t   ctx,
+                                                 aclDataType    dtype,
+                                                 int64_t        n_kv,
+                                                 int64_t        ne1,
+                                                 int64_t        ne2,
+                                                 int64_t        ne3,
+                                                 int64_t        m_ne1,
+                                                 int64_t        m_ne2,
+                                                 int64_t        m_ne3,
+                                                 int64_t        n_top,
+                                                 int64_t        n_blk,
+                                                 int64_t        n_pick,
+                                                 int64_t        n_extra,
+                                                 const void*    mask,
+                                                 const int32_t* top_k,
+                                                 const float*   score,
+                                                 const int32_t* blocks,
+                                                 const int32_t* extra,
+                                                 void*          dst) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (mask == nullptr || top_k == nullptr || dst == nullptr ||
+        (dtype != ACL_FLOAT16 && dtype != ACL_FLOAT) ||
+        !fits_u32(n_kv) || !fits_u32(ne1) || !fits_u32(ne2) || !fits_u32(ne3) ||
+        n_kv <= 0 || ne1 <= 0 || ne2 <= 0 || ne3 <= 0 ||
+        m_ne1 <= 0 || m_ne2 <= 0 || m_ne3 <= 0 || n_top < 0 || n_pick <= 0) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_llm_top_k_mask: invalid argument");
+    }
+    asckit_top_k_mask_params_t p{};
+    p.mask    = dev_addr(mask);
+    p.top_k   = dev_addr(top_k);
+    p.score   = score  ? dev_addr(score)  : 0ull;
+    p.blocks  = blocks ? dev_addr(blocks) : 0ull;
+    p.extra   = extra  ? dev_addr(extra)  : 0ull;
+    p.dst     = dev_addr(dst);
+    p.n_kv    = static_cast<uint32_t>(n_kv);
+    p.ne1     = static_cast<uint32_t>(ne1);
+    p.ne2     = static_cast<uint32_t>(ne2);
+    p.ne3     = static_cast<uint32_t>(ne3);
+    p.m_ne1   = static_cast<uint32_t>(m_ne1);
+    p.m_ne2   = static_cast<uint32_t>(m_ne2);
+    p.m_ne3   = static_cast<uint32_t>(m_ne3);
+    p.n_top   = static_cast<uint32_t>(n_top);
+    p.n_blk   = blocks ? static_cast<uint32_t>(n_blk) : 1u;
+    p.n_pick  = static_cast<uint32_t>(n_pick);
+    p.n_extra = extra  ? static_cast<uint32_t>(n_extra) : 0u;
+    p.flags   = (score ? 1u : 0u) | (blocks ? 2u : 0u) | (extra ? 4u : 0u);
+    const char* entry = (dtype == ACL_FLOAT16) ? "asckit_k_top_k_mask_f16" : "asckit_k_top_k_mask_f32";
+    return launch_bundle(ctx, "qwen4_ops", entry, &p, sizeof(p));
+}
+
+ASCKIT_API asckit_status_t asckit_llm_lightning_indexer_f32(asckit_ctx_t      ctx,
+                                                            int64_t           n_embd,
+                                                            int64_t           n_head,
+                                                            int64_t           n_tokens,
+                                                            int64_t           n_stream,
+                                                            int64_t           n_kv,
+                                                            int64_t           nem3,
+                                                            aclDataType       k_dtype,
+                                                            const float*      q,
+                                                            const void*       k,
+                                                            const float*      w,
+                                                            const aclFloat16* m,
+                                                            float*            dst) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (q == nullptr || k == nullptr || w == nullptr || m == nullptr || dst == nullptr ||
+        (k_dtype != ACL_FLOAT && k_dtype != ACL_FLOAT16) ||
+        n_embd <= 0 || n_head <= 0 || n_tokens <= 0 || n_stream <= 0 || n_kv <= 0 || nem3 <= 0) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_llm_lightning_indexer_f32: invalid argument");
+    }
+    asckit_lightning_idx_params_t p{};
+    p.q        = dev_addr(q);
+    p.k        = dev_addr(k);
+    p.w        = dev_addr(w);
+    p.m        = dev_addr(m);
+    p.dst      = dev_addr(dst);
+    p.n_embd   = static_cast<uint32_t>(n_embd);
+    p.n_head   = static_cast<uint32_t>(n_head);
+    p.n_tokens = static_cast<uint32_t>(n_tokens);
+    p.n_stream = static_cast<uint32_t>(n_stream);
+    p.n_kv     = static_cast<uint32_t>(n_kv);
+    p.nem3     = static_cast<uint32_t>(nem3);
+    p.k_is_f16 = (k_dtype == ACL_FLOAT16) ? 1u : 0u;
+    return launch_bundle(ctx, "qwen4_ops", "asckit_k_lightning_indexer_f32", &p, sizeof(p));
+}
+
 }  // extern "C"

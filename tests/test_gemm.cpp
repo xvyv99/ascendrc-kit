@@ -910,4 +910,365 @@ TEST_F(AsckitFixture, Q4I4NzMulMatIdSharedDownAndSkip) {
         }
     }
 }
+
+namespace {
+
+static void ref_get_scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
+    if (j < 4) {
+        *d = q[j] & 63;
+        *m = q[j + 4] & 63;
+    } else {
+        *d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        *m = (q[j + 4] >> 4)  | ((q[j]      >> 6) << 4);
+    }
+}
+
+static size_t ref_kquant_blk_bytes(asckit_kquant_kind_t kind) {
+    switch (kind) {
+        case ASCKIT_KQUANT_Q4_K: return 144;
+        case ASCKIT_KQUANT_Q5_K: return 176;
+        case ASCKIT_KQUANT_Q6_K: return 210;
+    }
+    return 0;
+}
+
+static void ref_dequant_kquant(asckit_kquant_kind_t kind,
+                               int64_t N,
+                               int64_t K,
+                               const uint8_t* raw,
+                               float* out) {
+    const int64_t nb = (N * K) / 256;
+    const size_t bsz = ref_kquant_blk_bytes(kind);
+    for (int64_t i = 0; i < nb; ++i) {
+        const uint8_t* blk = raw + static_cast<size_t>(i) * bsz;
+        float* y = out + static_cast<size_t>(i) * 256;
+        if (kind == ASCKIT_KQUANT_Q4_K) {
+            aclFloat16 dh, mh;
+            std::memcpy(&dh, blk + 0, 2);
+            std::memcpy(&mh, blk + 2, 2);
+            const float d   = aclFloat16ToFloat(dh);
+            const float min = aclFloat16ToFloat(mh);
+            const uint8_t* scales = blk + 4;
+            const uint8_t* q = blk + 16;
+            int is = 0;
+            for (int j = 0; j < 256; j += 64) {
+                uint8_t sc, m;
+                ref_get_scale_min_k4(is + 0, scales, &sc, &m);
+                const float d1 = d * sc, m1 = min * m;
+                ref_get_scale_min_k4(is + 1, scales, &sc, &m);
+                const float d2 = d * sc, m2 = min * m;
+                for (int l = 0; l < 32; ++l) *y++ = d1 * (q[l] & 0xF) - m1;
+                for (int l = 0; l < 32; ++l) *y++ = d2 * (q[l] >> 4)  - m2;
+                q += 32;
+                is += 2;
+            }
+        } else if (kind == ASCKIT_KQUANT_Q5_K) {
+            aclFloat16 dh, mh;
+            std::memcpy(&dh, blk + 0, 2);
+            std::memcpy(&mh, blk + 2, 2);
+            const float d   = aclFloat16ToFloat(dh);
+            const float min = aclFloat16ToFloat(mh);
+            const uint8_t* scales = blk + 4;
+            const uint8_t* qh = blk + 16;
+            const uint8_t* ql = blk + 48;
+            int is = 0;
+            uint8_t u1 = 1, u2 = 2;
+            for (int j = 0; j < 256; j += 64) {
+                uint8_t sc, m;
+                ref_get_scale_min_k4(is + 0, scales, &sc, &m);
+                const float d1 = d * sc, m1 = min * m;
+                ref_get_scale_min_k4(is + 1, scales, &sc, &m);
+                const float d2 = d * sc, m2 = min * m;
+                for (int l = 0; l < 32; ++l) *y++ = d1 * ((ql[l] & 0xF) + (qh[l] & u1 ? 16 : 0)) - m1;
+                for (int l = 0; l < 32; ++l) *y++ = d2 * ((ql[l] >> 4)  + (qh[l] & u2 ? 16 : 0)) - m2;
+                ql += 32;
+                is += 2;
+                u1 <<= 2;
+                u2 <<= 2;
+            }
+        } else {
+            const uint8_t* ql = blk + 0;
+            const uint8_t* qh = blk + 128;
+            const int8_t*  sc = reinterpret_cast<const int8_t*>(blk + 192);
+            aclFloat16 dh;
+            std::memcpy(&dh, blk + 208, 2);
+            const float d = aclFloat16ToFloat(dh);
+            for (int n = 0; n < 256; n += 128) {
+                for (int l = 0; l < 32; ++l) {
+                    const int is = l / 16;
+                    const int8_t q1 = static_cast<int8_t>((ql[l +  0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                    const int8_t q2 = static_cast<int8_t>((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                    const int8_t q3 = static_cast<int8_t>((ql[l +  0] >> 4)  | (((qh[l] >> 4) & 3) << 4)) - 32;
+                    const int8_t q4 = static_cast<int8_t>((ql[l + 32] >> 4)  | (((qh[l] >> 6) & 3) << 4)) - 32;
+                    y[l +  0] = d * sc[is + 0] * q1;
+                    y[l + 32] = d * sc[is + 2] * q2;
+                    y[l + 64] = d * sc[is + 4] * q3;
+                    y[l + 96] = d * sc[is + 6] * q4;
+                }
+                y  += 128;
+                ql += 64;
+                qh += 32;
+                sc += 8;
+            }
+        }
+    }
+}
+
+static std::vector<uint8_t> gen_kquant_raw(asckit_kquant_kind_t kind, int64_t N, int64_t K, int seed) {
+    const int64_t nb = (N * K) / 256;
+    const size_t bsz = ref_kquant_blk_bytes(kind);
+    std::vector<uint8_t> raw(static_cast<size_t>(nb) * bsz);
+    std::mt19937 rng(static_cast<uint32_t>(seed));
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    std::uniform_int_distribution<int> sc_dist(-12, 12);
+    std::uniform_real_distribution<float> f_dist(0.002f, 0.02f);
+    for (int64_t i = 0; i < nb; ++i) {
+        uint8_t* blk = raw.data() + static_cast<size_t>(i) * bsz;
+        for (size_t j = 0; j < bsz; ++j) blk[j] = static_cast<uint8_t>(byte_dist(rng));
+        if (kind == ASCKIT_KQUANT_Q4_K || kind == ASCKIT_KQUANT_Q5_K) {
+            const aclFloat16 d    = aclFloatToFloat16(f_dist(rng));
+            const aclFloat16 dmin = aclFloatToFloat16(f_dist(rng) * 0.5f);
+            std::memcpy(blk + 0, &d, 2);
+            std::memcpy(blk + 2, &dmin, 2);
+        } else {
+            const aclFloat16 d = aclFloatToFloat16(f_dist(rng));
+            std::memcpy(blk + 208, &d, 2);
+            int8_t* sc = reinterpret_cast<int8_t*>(blk + 192);
+            for (int j = 0; j < 16; ++j) sc[j] = static_cast<int8_t>(sc_dist(rng));
+        }
+    }
+    return raw;
+}
+
+}  // namespace
+
+TEST_F(AsckitFixture, KQuantDequantGemvAndGetRows) {
+    const asckit_kquant_kind_t kinds[] = { ASCKIT_KQUANT_Q4_K, ASCKIT_KQUANT_Q5_K, ASCKIT_KQUANT_Q6_K };
+    const char* names[] = { "Q4_K", "Q5_K", "Q6_K" };
+    const std::pair<int64_t, int64_t> shapes[] = { {16, 256}, {17, 1024}, {32, 3584} };
+
+    for (int ki = 0; ki < 3; ++ki) {
+        const auto kind = kinds[ki];
+        for (const auto& [N, K] : shapes) {
+            auto raw = gen_kquant_raw(kind, N, K, 1100 + ki * 100 + static_cast<int>(N));
+            std::vector<float> ref_w(static_cast<size_t>(N * K));
+            ref_dequant_kquant(kind, N, K, raw.data(), ref_w.data());
+
+            asckit::test::GuardedBuffer<uint8_t> dB(raw.size());
+            asckit::test::GuardedBuffer<aclFloat16> dW16(static_cast<size_t>(N * K));
+            dB.upload(raw);
+
+            // 1. Dequant -> F16
+            ASSERT_EQ(asckit_ggml_dequant_kquant_f16(ctx(), kind, N, K, dB.data(), dW16.data()), ASCKIT_OK)
+                << names[ki] << " " << asckit_ctx_get_last_error(ctx());
+            sync();
+            dW16.check_guards();
+            auto got_w16 = dW16.download();
+            std::vector<float> got_w(got_w16.size());
+            for (size_t i = 0; i < got_w.size(); ++i) got_w[i] = aclFloat16ToFloat(got_w16[i]);
+            asckit::test::expect_allclose(ref_w.data(), got_w.data(), got_w.size(), 5e-3, 3e-3, names[ki]);
+
+            // 2. GEMV -> F32 (M=1 and M=3)
+            for (int64_t M : { int64_t{1}, int64_t{3} }) {
+                auto hA = asckit::test::gen_uniform_f32(static_cast<size_t>(M * K), -1.0f, 1.0f,
+                                                        1300 + ki * 10 + static_cast<int>(M));
+                auto ref_c = asckit::test::ref_gemm(hA, ref_w, {}, M, N, K, false, true);
+                asckit::test::GuardedBuffer<float> dA(hA.size()), dC(ref_c.size());
+                dA.upload(hA);
+                ASSERT_EQ(asckit_ggml_gemv_kquant_f32(ctx(), kind, M, N, K, dA.data(), dB.data(), dC.data()), ASCKIT_OK)
+                    << names[ki] << " " << asckit_ctx_get_last_error(ctx());
+                sync();
+                dC.check_guards();
+                auto got_c = dC.download();
+                auto stats = asckit::test::compare_arrays(ref_c.data(), got_c.data(), got_c.size(), 1.0, 0.2);
+                EXPECT_GT(stats.cosine, 0.99999) << names[ki] << " M=" << M << " N=" << N << " K=" << K;
+                EXPECT_EQ(stats.errors, 0u) << names[ki] << " max_abs=" << stats.max_abs;
+            }
+
+            // 3. GET_ROWS -> F32 (INT32 & INT64, with out-of-bounds sentinel)
+            if (N >= 16) {
+                const std::vector<int32_t> hIdx32 = { 0, static_cast<int32_t>(N - 1), -1, 5, 1 };
+                std::vector<int64_t> hIdx64(hIdx32.begin(), hIdx32.end());
+                asckit::test::GuardedBuffer<int32_t> dI32(hIdx32.size());
+                asckit::test::GuardedBuffer<int64_t> dI64(hIdx64.size());
+                asckit::test::GuardedBuffer<float> dRows(hIdx32.size() * static_cast<size_t>(K));
+                dI32.upload(hIdx32);
+                dI64.upload(hIdx64);
+
+                std::vector<float> ref_rows(hIdx32.size() * static_cast<size_t>(K), 0.0f);
+                for (size_t r = 0; r < hIdx32.size(); ++r) {
+                    if (hIdx32[r] >= 0 && hIdx32[r] < N) {
+                        std::memcpy(ref_rows.data() + r * static_cast<size_t>(K),
+                                    ref_w.data() + static_cast<size_t>(hIdx32[r]) * static_cast<size_t>(K),
+                                    static_cast<size_t>(K) * sizeof(float));
+                    }
+                }
+
+                ASSERT_EQ(asckit_ggml_get_rows_kquant_f32(ctx(), kind, dB.data(), N, K,
+                                                          dI32.data(), ACL_INT32, hIdx32.size(), dRows.data()),
+                          ASCKIT_OK);
+                sync();
+                dRows.check_guards();
+                asckit::test::expect_allclose(ref_rows.data(), dRows.download().data(), ref_rows.size(), 5e-3, 3e-3, names[ki]);
+
+                ASSERT_EQ(asckit_ggml_get_rows_kquant_f32(ctx(), kind, dB.data(), N, K,
+                                                          dI64.data(), ACL_INT64, hIdx64.size(), dRows.data()),
+                          ASCKIT_OK);
+                sync();
+                dRows.check_guards();
+                asckit::test::expect_allclose(ref_rows.data(), dRows.download().data(), ref_rows.size(), 5e-3, 3e-3, names[ki]);
+            }
+        }
+    }
+}
+
+TEST_F(AsckitFixture, KQuantMulMatId) {
+    constexpr int64_t N = 64, K = 512, n_expert = 4, n_used = 3, n_tokens = 2;
+    const std::vector<int32_t> hIds = { 2, -1, 2,  0, 3, 1 };
+    asckit::test::GuardedBuffer<int32_t> dIds(hIds.size());
+    dIds.upload(hIds);
+
+    for (auto kind : { ASCKIT_KQUANT_Q4_K, ASCKIT_KQUANT_Q5_K, ASCKIT_KQUANT_Q6_K }) {
+        const size_t stride = static_cast<size_t>((N * K) / 256) * ref_kquant_blk_bytes(kind);
+        std::vector<uint8_t> hB(n_expert * stride);
+        std::vector<std::vector<float>> ref_w(n_expert, std::vector<float>(static_cast<size_t>(N * K)));
+        for (int64_t e = 0; e < n_expert; ++e) {
+            auto ex = gen_kquant_raw(kind, N, K, 1500 + static_cast<int>(kind) * 20 + static_cast<int>(e));
+            std::memcpy(hB.data() + static_cast<size_t>(e) * stride, ex.data(), stride);
+            ref_dequant_kquant(kind, N, K, ex.data(), ref_w[e].data());
+        }
+        asckit::test::GuardedBuffer<uint8_t> dB(hB.size());
+        dB.upload(hB);
+
+        for (int64_t n_b : { int64_t{1}, n_used }) {
+            auto hA = asckit::test::gen_uniform_f32(static_cast<size_t>(n_tokens * n_b * K), -1.0f, 1.0f,
+                                                    1600 + static_cast<int>(n_b));
+            asckit::test::GuardedBuffer<float> dA(hA.size()), dC(static_cast<size_t>(n_tokens * n_used * N));
+            dA.upload(hA);
+            ASSERT_EQ(asckit_ggml_mul_mat_id_kquant_f32(ctx(), kind, N, K, n_expert, n_used, n_b, n_tokens,
+                                                        dA.data(), dB.data(), stride, dIds.data(), dC.data()),
+                      ASCKIT_OK) << asckit_ctx_get_last_error(ctx());
+            sync();
+            dC.check_guards();
+            auto got = dC.download();
+            for (int64_t t = 0; t < n_tokens; ++t) {
+                for (int64_t s = 0; s < n_used; ++s) {
+                    const int64_t job = t * n_used + s;
+                    const int32_t eid = hIds[static_cast<size_t>(job)];
+                    const float* row = got.data() + static_cast<size_t>(job * N);
+                    if (eid < 0) {
+                        for (int64_t n = 0; n < N; ++n) ASSERT_EQ(row[n], 0.0f);
+                    } else {
+                        const int64_t a_row = t * n_b + (n_b == 1 ? 0 : s);
+                        std::vector<float> a_vec(hA.begin() + a_row * K, hA.begin() + (a_row + 1) * K);
+                        auto ref = asckit::test::ref_gemm(a_vec, ref_w[eid], {}, 1, N, K, false, true);
+                        auto stats = asckit::test::compare_arrays(ref.data(), row, static_cast<size_t>(N), 1.0, 0.2);
+                        EXPECT_GT(stats.cosine, 0.99999);
+                        EXPECT_EQ(stats.errors, 0u) << "max_abs=" << stats.max_abs;
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST_F(AsckitFixture, KQuantPlanarRoundTripDequantGemvGetRowsAndId) {
+    const asckit_kquant_kind_t kinds[] = { ASCKIT_KQUANT_Q4_K, ASCKIT_KQUANT_Q5_K, ASCKIT_KQUANT_Q6_K };
+    const char* names[] = { "Q4_K_planar", "Q5_K_planar", "Q6_K_planar" };
+    const std::pair<int64_t, int64_t> shapes[] = { {16, 256}, {17, 1024}, {64, 3584}, {512, 1024} };
+
+    for (int ki = 0; ki < 3; ++ki) {
+        const auto kind = kinds[ki];
+        for (const auto& [N, K] : shapes) {
+            const size_t nb = static_cast<size_t>((N * K) / 256);
+            auto raw = gen_kquant_raw(kind, N, K, 2100 + ki * 100 + static_cast<int>(N));
+            std::vector<float> ref_w(static_cast<size_t>(N * K));
+            ref_dequant_kquant(kind, N, K, raw.data(), ref_w.data());
+
+            std::vector<uint8_t> hQs(nb * 128);
+            std::vector<uint8_t> hQh(kind == ASCKIT_KQUANT_Q5_K ? nb * 32 : (kind == ASCKIT_KQUANT_Q6_K ? nb * 64 : 1));
+            std::vector<int8_t>  hSc(kind == ASCKIT_KQUANT_Q6_K ? nb * 16 : nb * 8);
+            std::vector<int8_t>  hMn(kind == ASCKIT_KQUANT_Q6_K ? 1 : nb * 8);
+            std::vector<aclFloat16> hD(nb);
+            std::vector<aclFloat16> hNdm(kind == ASCKIT_KQUANT_Q6_K ? 1 : nb);
+
+            uint8_t* pQh = (kind == ASCKIT_KQUANT_Q4_K) ? nullptr : hQh.data();
+            int8_t*  pMn = (kind == ASCKIT_KQUANT_Q6_K) ? nullptr : hMn.data();
+            aclFloat16* pNdm = (kind == ASCKIT_KQUANT_Q6_K) ? nullptr : hNdm.data();
+
+            ASSERT_EQ(asckit_ggml_pack_kquant_planar(kind, N, K, raw.data(),
+                                                     hQs.data(), pQh, hSc.data(), pMn, hD.data(), pNdm), ASCKIT_OK);
+
+            // Round-trip unpack check
+            std::vector<uint8_t> rt(raw.size());
+            ASSERT_EQ(asckit_ggml_unpack_kquant_planar(kind, N, K,
+                                                       hQs.data(), pQh, hSc.data(), pMn, hD.data(), pNdm, rt.data()), ASCKIT_OK);
+            std::vector<float> rt_w(ref_w.size());
+            ref_dequant_kquant(kind, N, K, rt.data(), rt_w.data());
+            asckit::test::expect_allclose(ref_w.data(), rt_w.data(), ref_w.size(), 1e-6, 1e-6, names[ki]);
+
+            asckit::test::GuardedBuffer<uint8_t>    dQs(hQs.size()), dQh(hQh.size());
+            asckit::test::GuardedBuffer<int8_t>     dSc(hSc.size()), dMn(hMn.size());
+            asckit::test::GuardedBuffer<aclFloat16> dD(hD.size()), dNdm(hNdm.size());
+            asckit::test::GuardedBuffer<aclFloat16> dW16(static_cast<size_t>(N * K));
+            dQs.upload(hQs); dQh.upload(hQh); dSc.upload(hSc); dMn.upload(hMn); dD.upload(hD); dNdm.upload(hNdm);
+
+            const uint8_t*    dpQh  = (kind == ASCKIT_KQUANT_Q4_K) ? nullptr : dQh.data();
+            const int8_t*     dpMn  = (kind == ASCKIT_KQUANT_Q6_K) ? nullptr : dMn.data();
+            const aclFloat16* dpNdm = (kind == ASCKIT_KQUANT_Q6_K) ? nullptr : dNdm.data();
+
+            // 1. Dequant -> F16
+            ASSERT_EQ(asckit_ggml_dequant_kquant_planar_f16(ctx(), kind, N, K,
+                                                            dQs.data(), dpQh, dSc.data(), dpMn, dD.data(), dpNdm,
+                                                            dW16.data()), ASCKIT_OK)
+                << names[ki] << " " << asckit_ctx_get_last_error(ctx());
+            sync();
+            dW16.check_guards();
+            auto got_w16 = dW16.download();
+            std::vector<float> got_w(got_w16.size());
+            for (size_t i = 0; i < got_w.size(); ++i) got_w[i] = aclFloat16ToFloat(got_w16[i]);
+            asckit::test::expect_allclose(ref_w.data(), got_w.data(), got_w.size(), 5e-3, 3e-3, names[ki]);
+
+            // 2. GEMV -> F32
+            for (int64_t M : { int64_t{1}, int64_t{3} }) {
+                auto hA = asckit::test::gen_uniform_f32(static_cast<size_t>(M * K), -1.0f, 1.0f, 2300 + ki * 10 + static_cast<int>(M));
+                auto ref_c = asckit::test::ref_gemm(hA, ref_w, {}, M, N, K, false, true);
+                asckit::test::GuardedBuffer<float> dA(hA.size()), dC(ref_c.size());
+                dA.upload(hA);
+                ASSERT_EQ(asckit_ggml_gemv_kquant_planar_f32(ctx(), kind, M, N, K, dA.data(),
+                                                             dQs.data(), dpQh, dSc.data(), dpMn, dD.data(), dpNdm,
+                                                             dC.data()), ASCKIT_OK)
+                    << names[ki] << " " << asckit_ctx_get_last_error(ctx());
+                sync();
+                dC.check_guards();
+                auto got_c = dC.download();
+                // Register-accumulated FP16 dot + FP32 final reduce: exact cosine >= 0.99999.
+                auto stats = asckit::test::compare_arrays(ref_c.data(), got_c.data(), ref_c.size(), 1.0, 0.2);
+                EXPECT_GT(stats.cosine, 0.99999) << names[ki] << " M=" << M << " N=" << N << " K=" << K;
+                EXPECT_EQ(stats.errors, 0u) << names[ki] << " max_abs=" << stats.max_abs;
+            }
+
+            // 3. GET_ROWS -> F32
+            const std::vector<int32_t> hIdx = { 0, static_cast<int32_t>(N - 1), -1, 5 };
+            asckit::test::GuardedBuffer<int32_t> dIdx(hIdx.size());
+            asckit::test::GuardedBuffer<float> dRows(hIdx.size() * static_cast<size_t>(K));
+            dIdx.upload(hIdx);
+            std::vector<float> ref_rows(hIdx.size() * static_cast<size_t>(K), 0.0f);
+            for (size_t r = 0; r < hIdx.size(); ++r) {
+                if (hIdx[r] >= 0 && hIdx[r] < N) {
+                    std::memcpy(ref_rows.data() + r * static_cast<size_t>(K),
+                                ref_w.data() + static_cast<size_t>(hIdx[r]) * static_cast<size_t>(K),
+                                static_cast<size_t>(K) * sizeof(float));
+                }
+            }
+            ASSERT_EQ(asckit_ggml_get_rows_kquant_planar_f32(ctx(), kind,
+                                                             dQs.data(), dpQh, dSc.data(), dpMn, dD.data(), dpNdm,
+                                                             N, K, dIdx.data(), ACL_INT32, hIdx.size(), dRows.data()),
+                      ASCKIT_OK);
+            sync();
+            dRows.check_guards();
+            asckit::test::expect_allclose(ref_rows.data(), dRows.download().data(), ref_rows.size(), 5e-3, 3e-3, names[ki]);
+        }
+    }
+}
 #endif  // ASCKIT_WITH_GGML_ADAPTER

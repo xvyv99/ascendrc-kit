@@ -147,6 +147,80 @@ ASCKIT_API asckit_status_t asckit_llm_gated_delta_net_f32(asckit_ctx_t ctx,
                                                           float*       out_attn,
                                                           float*       out_state);
 
+/* DeepSeek-V4 / Qwen4 Hyper-Connection pre-mix (GGML_OP_DSV4_HC_PRE, FP32):
+ *   x:       [n_embd, hc, n_tokens]
+ *   weights: gated [n_embd, hc, n_tokens] (sigmoid) or ungated [hc, n_tokens]
+ *   dst:     [n_embd, n_tokens]
+ */
+ASCKIT_API asckit_status_t asckit_llm_dsv4_hc_pre_f32(asckit_ctx_t ctx,
+                                                      int64_t      n_embd,
+                                                      int64_t      hc,
+                                                      int64_t      n_tokens,
+                                                      float        scale,
+                                                      int32_t      gated,
+                                                      const float* x,
+                                                      const float* weights,
+                                                      float*       dst);
+
+/* DeepSeek-V4 / Qwen4 Hyper-Connection post-mix (GGML_OP_DSV4_HC_POST, FP32):
+ *   x:        [n_embd, n_tokens]
+ *   residual: [n_embd, hc, n_tokens]
+ *   post:     [hc, n_tokens]
+ *   comb:     optional [hc, hc, n_tokens] (NULL = identity mixing)
+ *   dst:      [n_embd, hc, n_tokens]
+ */
+ASCKIT_API asckit_status_t asckit_llm_dsv4_hc_post_f32(asckit_ctx_t ctx,
+                                                       int64_t      n_embd,
+                                                       int64_t      hc,
+                                                       int64_t      n_tokens,
+                                                       const float* x,
+                                                       const float* residual,
+                                                       const float* post,
+                                                       const float* comb,
+                                                       float*       dst);
+
+/* Top-K sparse attention mask selection (GGML_OP_TOP_K_MASK, F16/F32, contiguous). */
+ASCKIT_API asckit_status_t asckit_llm_top_k_mask(asckit_ctx_t   ctx,
+                                                 aclDataType    dtype,
+                                                 int64_t        n_kv,
+                                                 int64_t        ne1,
+                                                 int64_t        ne2,
+                                                 int64_t        ne3,
+                                                 int64_t        m_ne1,
+                                                 int64_t        m_ne2,
+                                                 int64_t        m_ne3,
+                                                 int64_t        n_top,
+                                                 int64_t        n_blk,
+                                                 int64_t        n_pick,
+                                                 int64_t        n_extra,
+                                                 const void*    mask,
+                                                 const int32_t* top_k,
+                                                 const float*   score,
+                                                 const int32_t* blocks,
+                                                 const int32_t* extra,
+                                                 void*          dst);
+
+/* Lightning Indexer sparse attention scorer (GGML_OP_LIGHTNING_INDEXER, contiguous).
+ *   q:   [n_embd, n_head, n_tokens, n_stream] (F32)
+ *   k:   [n_embd, 1, n_kv, n_stream] (F32 or F16)
+ *   w:   [n_head, n_tokens, 1, n_stream] (F32)
+ *   m:   [n_kv, n_tokens, 1, nem3] (F16)
+ *   dst: [n_kv, n_tokens, 1, n_stream] (F32)
+ */
+ASCKIT_API asckit_status_t asckit_llm_lightning_indexer_f32(asckit_ctx_t      ctx,
+                                                            int64_t           n_embd,
+                                                            int64_t           n_head,
+                                                            int64_t           n_tokens,
+                                                            int64_t           n_stream,
+                                                            int64_t           n_kv,
+                                                            int64_t           nem3,
+                                                            aclDataType       k_dtype,
+                                                            const float*      q,
+                                                            const void*       k,
+                                                            const float*      w,
+                                                            const aclFloat16* m,
+                                                            float*            dst);
+
 #ifdef __cplusplus
 }  /* extern "C" */
 #endif

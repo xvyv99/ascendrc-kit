@@ -226,6 +226,39 @@ asckit_add_kernel(
         asckit_k_gated_delta_net_f32
 )
 
+asckit_add_kernel(
+    NAME qwen4_ops
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/llm/qwen4_ops.cpp"
+    ENTRIES
+        asckit_k_dsv4_hc_pre_f32
+        asckit_k_dsv4_hc_post_f32
+        asckit_k_top_k_mask_f16
+        asckit_k_top_k_mask_f32
+        asckit_k_lightning_indexer_f32
+)
+
+if(ASCKIT_ENABLE_GGML_ADAPTER)
+    asckit_add_kernel(
+        NAME kquant_ggml
+        SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/adapters/ggml/kquant_ggml.cpp"
+        ENTRIES
+            asckit_k_dequant_kquant_f16
+            asckit_k_gemv_kquant_f32
+            asckit_k_mul_mat_id_kquant_f32
+            asckit_k_get_rows_kquant_f32
+    )
+    asckit_add_kernel(
+        NAME kquant_planar
+        NO_AUTO_SYNC
+        SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/adapters/ggml/kquant_planar.cpp"
+        ENTRIES
+            asckit_k_dequant_kquant_planar_f16
+            asckit_k_gemv_kquant_planar_f32
+            asckit_k_mul_mat_id_kquant_planar_f32
+            asckit_k_get_rows_kquant_planar_f32
+    )
+endif()
+
 asckit_finalize_kernels(
     OUT_SOURCES ASCKIT_KERNEL_EMBED_SOURCES
     TARGET_NAME asckit_kernels
@@ -254,7 +287,13 @@ if(ASCKIT_ENABLE_GGML_ADAPTER)
     list(APPEND ASCKIT_HOST_SOURCES
         src/adapters/ggml/pack_ggml.cpp
         src/adapters/ggml/ggml_ops.cpp
+        src/adapters/ggml/kquant_ops.cpp
     )
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
+        set_source_files_properties(src/adapters/ggml/kquant_ops.cpp
+            PROPERTIES COMPILE_OPTIONS "-march=armv8.2-a+dotprod+fp16"
+        )
+    endif()
 endif()
 
 add_library(asckit_objects OBJECT ${ASCKIT_HOST_SOURCES})

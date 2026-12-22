@@ -219,4 +219,171 @@ ASCKIT_API asckit_status_t asckit_ggml_unpack_q4_i4nz(int64_t           N,
     return ASCKIT_OK;
 }
 
+static void kquant_get_scale_min_k4(int j, const uint8_t* q, uint8_t* sc, uint8_t* m) {
+    if (j < 4) {
+        *sc = q[j] & 63;
+        *m  = q[j + 4] & 63;
+    } else {
+        *sc = static_cast<uint8_t>((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4));
+        *m  = static_cast<uint8_t>((q[j + 4] >> 4)  | ((q[j]      >> 6) << 4));
+    }
+}
+
+static void kquant_set_scale_min_k4(const uint8_t sc[8], const uint8_t m[8], uint8_t q[12]) {
+    std::memset(q, 0, 12);
+    for (int j = 0; j < 4; ++j) {
+        q[j]     |= static_cast<uint8_t>(sc[j] & 63);
+        q[j + 4] |= static_cast<uint8_t>(m[j]  & 63);
+    }
+    for (int j = 4; j < 8; ++j) {
+        q[j + 4] |= static_cast<uint8_t>((sc[j] & 0xF) | ((m[j] & 0xF) << 4));
+        q[j - 4] |= static_cast<uint8_t>((sc[j] >> 4) << 6);
+        q[j]     |= static_cast<uint8_t>((m[j]  >> 4) << 6);
+    }
+}
+
+ASCKIT_API asckit_status_t asckit_ggml_pack_kquant_planar(asckit_kquant_kind_t kind,
+                                                          int64_t              N,
+                                                          int64_t              K,
+                                                          const void*          src_ggml_kquant,
+                                                          uint8_t*             dst_qs,
+                                                          uint8_t*             dst_qh,
+                                                          int8_t*              dst_sc,
+                                                          int8_t*              dst_mn,
+                                                          aclFloat16*          dst_d,
+                                                          aclFloat16*          dst_ndm) {
+    if (src_ggml_kquant == nullptr || dst_qs == nullptr || dst_sc == nullptr || dst_d == nullptr ||
+        N <= 0 || K <= 0 || (K % 256) != 0) {
+        return ASCKIT_ERR_INVALID_ARG;
+    }
+    if (kind == ASCKIT_KQUANT_Q4_K) {
+        if (dst_mn == nullptr || dst_ndm == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    } else if (kind == ASCKIT_KQUANT_Q5_K) {
+        if (dst_qh == nullptr || dst_mn == nullptr || dst_ndm == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    } else if (kind == ASCKIT_KQUANT_Q6_K) {
+        if (dst_qh == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    } else {
+        return ASCKIT_ERR_INVALID_ARG;
+    }
+
+    const size_t nb  = static_cast<size_t>((N * K) / 256);
+    const uint8_t* s = static_cast<const uint8_t*>(src_ggml_kquant);
+    uint16_t* pd     = reinterpret_cast<uint16_t*>(dst_d);
+    uint16_t* pndm   = reinterpret_cast<uint16_t*>(dst_ndm);
+
+    if (kind == ASCKIT_KQUANT_Q4_K) {
+        for (size_t i = 0; i < nb; ++i) {
+            const uint8_t* blk = s + i * 144u;
+            uint16_t d_bits = 0, dm_bits = 0;
+            std::memcpy(&d_bits,  blk + 0, 2);
+            std::memcpy(&dm_bits, blk + 2, 2);
+            pd[i]   = d_bits;
+            pndm[i] = dm_bits ^ 0x8000u;
+            for (int j = 0; j < 8; ++j) {
+                uint8_t sc = 0, m = 0;
+                kquant_get_scale_min_k4(j, blk + 4, &sc, &m);
+                dst_sc[i * 8u + j] = static_cast<int8_t>(sc);
+                dst_mn[i * 8u + j] = static_cast<int8_t>(m);
+            }
+            std::memcpy(dst_qs + i * 128u, blk + 16, 128u);
+        }
+    } else if (kind == ASCKIT_KQUANT_Q5_K) {
+        for (size_t i = 0; i < nb; ++i) {
+            const uint8_t* blk = s + i * 176u;
+            uint16_t d_bits = 0, dm_bits = 0;
+            std::memcpy(&d_bits,  blk + 0, 2);
+            std::memcpy(&dm_bits, blk + 2, 2);
+            pd[i]   = d_bits;
+            pndm[i] = dm_bits ^ 0x8000u;
+            for (int j = 0; j < 8; ++j) {
+                uint8_t sc = 0, m = 0;
+                kquant_get_scale_min_k4(j, blk + 4, &sc, &m);
+                dst_sc[i * 8u + j] = static_cast<int8_t>(sc);
+                dst_mn[i * 8u + j] = static_cast<int8_t>(m);
+            }
+            std::memcpy(dst_qh + i * 32u,  blk + 16, 32u);
+            std::memcpy(dst_qs + i * 128u, blk + 48, 128u);
+        }
+    } else {
+        for (size_t i = 0; i < nb; ++i) {
+            const uint8_t* blk = s + i * 210u;
+            std::memcpy(dst_qs + i * 128u, blk + 0,   128u);
+            std::memcpy(dst_qh + i * 64u,  blk + 128, 64u);
+            std::memcpy(dst_sc + i * 16u,  blk + 192, 16u);
+            uint16_t d_bits = 0;
+            std::memcpy(&d_bits, blk + 208, 2);
+            pd[i] = d_bits;
+        }
+    }
+    return ASCKIT_OK;
+}
+
+ASCKIT_API asckit_status_t asckit_ggml_unpack_kquant_planar(asckit_kquant_kind_t kind,
+                                                            int64_t              N,
+                                                            int64_t              K,
+                                                            const uint8_t*       src_qs,
+                                                            const uint8_t*       src_qh,
+                                                            const int8_t*        src_sc,
+                                                            const int8_t*        src_mn,
+                                                            const aclFloat16*    src_d,
+                                                            const aclFloat16*    src_ndm,
+                                                            void*                dst_ggml_kquant) {
+    if (dst_ggml_kquant == nullptr || src_qs == nullptr || src_sc == nullptr || src_d == nullptr ||
+        N <= 0 || K <= 0 || (K % 256) != 0) {
+        return ASCKIT_ERR_INVALID_ARG;
+    }
+    const size_t nb  = static_cast<size_t>((N * K) / 256);
+    uint8_t* d_out   = static_cast<uint8_t*>(dst_ggml_kquant);
+    const uint16_t* pd   = reinterpret_cast<const uint16_t*>(src_d);
+    const uint16_t* pndm = reinterpret_cast<const uint16_t*>(src_ndm);
+
+    if (kind == ASCKIT_KQUANT_Q4_K) {
+        if (src_mn == nullptr || src_ndm == nullptr) return ASCKIT_ERR_INVALID_ARG;
+        for (size_t i = 0; i < nb; ++i) {
+            uint8_t* blk = d_out + i * 144u;
+            uint16_t d_bits  = pd[i];
+            uint16_t dm_bits = pndm[i] ^ 0x8000u;
+            std::memcpy(blk + 0, &d_bits, 2);
+            std::memcpy(blk + 2, &dm_bits, 2);
+            uint8_t sc[8], m[8];
+            for (int j = 0; j < 8; ++j) {
+                sc[j] = static_cast<uint8_t>(src_sc[i * 8u + j]);
+                m[j]  = static_cast<uint8_t>(src_mn[i * 8u + j]);
+            }
+            kquant_set_scale_min_k4(sc, m, blk + 4);
+            std::memcpy(blk + 16, src_qs + i * 128u, 128u);
+        }
+    } else if (kind == ASCKIT_KQUANT_Q5_K) {
+        if (src_qh == nullptr || src_mn == nullptr || src_ndm == nullptr) return ASCKIT_ERR_INVALID_ARG;
+        for (size_t i = 0; i < nb; ++i) {
+            uint8_t* blk = d_out + i * 176u;
+            uint16_t d_bits  = pd[i];
+            uint16_t dm_bits = pndm[i] ^ 0x8000u;
+            std::memcpy(blk + 0, &d_bits, 2);
+            std::memcpy(blk + 2, &dm_bits, 2);
+            uint8_t sc[8], m[8];
+            for (int j = 0; j < 8; ++j) {
+                sc[j] = static_cast<uint8_t>(src_sc[i * 8u + j]);
+                m[j]  = static_cast<uint8_t>(src_mn[i * 8u + j]);
+            }
+            kquant_set_scale_min_k4(sc, m, blk + 4);
+            std::memcpy(blk + 16, src_qh + i * 32u,  32u);
+            std::memcpy(blk + 48, src_qs + i * 128u, 128u);
+        }
+    } else if (kind == ASCKIT_KQUANT_Q6_K) {
+        if (src_qh == nullptr) return ASCKIT_ERR_INVALID_ARG;
+        for (size_t i = 0; i < nb; ++i) {
+            uint8_t* blk = d_out + i * 210u;
+            std::memcpy(blk + 0,   src_qs + i * 128u, 128u);
+            std::memcpy(blk + 128, src_qh + i * 64u,  64u);
+            std::memcpy(blk + 192, src_sc + i * 16u,  16u);
+            uint16_t d_bits = pd[i];
+            std::memcpy(blk + 208, &d_bits, 2);
+        }
+    } else {
+        return ASCKIT_ERR_INVALID_ARG;
+    }
+    return ASCKIT_OK;
+}
+
 }  // extern "C"

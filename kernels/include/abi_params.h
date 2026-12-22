@@ -279,6 +279,136 @@ typedef struct asckit_pad4d_params {
     uint32_t lp[4];
 } asckit_pad4d_params_t;
 
+typedef struct asckit_kquant_params {
+    uint64_t A;
+    uint64_t B;
+    uint64_t C;
+    uint32_t M;
+    uint32_t N;
+    uint32_t K;
+    uint32_t kind;       // 0: Q4_K, 1: Q5_K, 2: Q6_K
+} asckit_kquant_params_t;
+
+typedef struct asckit_kquant_id_params {
+    uint64_t A;
+    uint64_t B_base;
+    uint64_t ids;
+    uint64_t C;
+    uint64_t b_stride_bytes;
+    uint32_t N;
+    uint32_t K;
+    uint32_t kind;
+    uint32_t n_expert;
+    uint32_t n_used;
+    uint32_t n_b;
+    uint32_t n_tokens;
+    uint32_t reserved;
+} asckit_kquant_id_params_t;
+
+typedef struct asckit_kquant_planar_params {
+    uint64_t A;          // float32 [M, K] or idx ptr (get_rows)
+    uint64_t qs;         // uint8_t [nb * 128]
+    uint64_t qh;         // uint8_t [nb * 32] (Q5_K) or [nb * 64] (Q6_K)
+    uint64_t sc;         // int8_t  [nb * 8] (Q4_K/Q5_K) or [nb * 16] (Q6_K)
+    uint64_t mn;         // int8_t  [nb * 8] (Q4_K/Q5_K)
+    uint64_t d;          // half    [nb]
+    uint64_t ndm;        // half    [nb] (pre-negated -dmin for Q4_K/Q5_K)
+    uint64_t C;          // float32 [M, N] or half [N, K]
+    uint32_t M;          // or n_idx (get_rows)
+    uint32_t N;          // or src_rows (get_rows)
+    uint32_t K;          // or cols (get_rows), multiple of 256
+    uint32_t kind;       // 0: Q4_K, 1: Q5_K, 2: Q6_K
+    uint32_t idx_is_i64; // get_rows only
+    uint32_t reserved;
+} asckit_kquant_planar_params_t;
+
+typedef struct asckit_kquant_planar_id_params {
+    uint64_t A;
+    uint64_t qs_base;
+    uint64_t qh_base;
+    uint64_t sc_base;
+    uint64_t mn_base;
+    uint64_t d_base;
+    uint64_t ndm_base;
+    uint64_t ids;
+    uint64_t C;
+    uint64_t qs_stride;
+    uint64_t qh_stride;
+    uint64_t sc_stride;
+    uint64_t mn_stride;
+    uint64_t d_stride;
+    uint64_t ndm_stride;
+    uint32_t N;
+    uint32_t K;
+    uint32_t kind;
+    uint32_t n_expert;
+    uint32_t n_used;
+    uint32_t n_b;
+    uint32_t n_tokens;
+    uint32_t reserved;
+} asckit_kquant_planar_id_params_t;
+
+typedef struct asckit_dsv4_hc_pre_params {
+    uint64_t x;        // [n_embd, hc, n_tokens] f32
+    uint64_t w;        // gated: [n_embd, hc, n_tokens]; ungated: [hc, n_tokens] f32
+    uint64_t dst;      // [n_embd, n_tokens] f32
+    uint32_t n_embd;
+    uint32_t hc;
+    uint32_t n_tokens;
+    uint32_t gated;
+    float    scale;
+    uint32_t reserved;
+} asckit_dsv4_hc_pre_params_t;
+
+typedef struct asckit_dsv4_hc_post_params {
+    uint64_t x;        // [n_embd, n_tokens] f32
+    uint64_t residual; // [n_embd, hc, n_tokens] f32
+    uint64_t post;     // [hc, n_tokens] f32
+    uint64_t comb;     // optional [hc, hc, n_tokens] f32 (0 = NULL)
+    uint64_t dst;      // [n_embd, hc, n_tokens] f32
+    uint32_t n_embd;
+    uint32_t hc;
+    uint32_t n_tokens;
+    uint32_t has_comb;
+} asckit_dsv4_hc_post_params_t;
+
+typedef struct asckit_top_k_mask_params {
+    uint64_t mask;     // [n_kv, ne1, ne2, ne3] f16/f32
+    uint64_t top_k;    // [n_top, ne1, ne2, ne3] i32
+    uint64_t score;    // optional [n_pick, ne1, ne2, ne3] f32
+    uint64_t blocks;   // optional [n_blk, n_pick] i32
+    uint64_t extra;    // optional [n_extra, ne1, ne2, ne3] i32
+    uint64_t dst;      // [n_kv, ne1, ne2, ne3] f16/f32
+    uint32_t n_kv;
+    uint32_t ne1;
+    uint32_t ne2;
+    uint32_t ne3;
+    uint32_t m_ne1;
+    uint32_t m_ne2;
+    uint32_t m_ne3;
+    uint32_t n_top;
+    uint32_t n_blk;
+    uint32_t n_pick;
+    uint32_t n_extra;
+    uint32_t flags;    // bit0: has_score, bit1: has_blocks, bit2: has_extra
+} asckit_top_k_mask_params_t;
+
+typedef struct asckit_lightning_idx_params {
+    uint64_t q;        // [n_embd, n_head, n_tokens, n_stream] f32
+    uint64_t k;        // [n_embd, 1, n_kv, n_stream] f32 or f16
+    uint64_t w;        // [n_head, n_tokens, 1, n_stream] f32
+    uint64_t m;        // [n_kv, n_tokens, 1, nem3] f16
+    uint64_t dst;      // [n_kv, n_tokens, 1, n_stream] f32
+    uint32_t n_embd;
+    uint32_t n_head;
+    uint32_t n_tokens;
+    uint32_t n_stream;
+    uint32_t n_kv;
+    uint32_t nem3;
+    uint32_t k_is_f16;
+    uint32_t reserved;
+} asckit_lightning_idx_params_t;
+
 #ifdef __cplusplus
 }  // extern "C"
 
@@ -306,6 +436,14 @@ ASCKIT_CHECK_ABI(asckit_cont4d_params_t);
 ASCKIT_CHECK_ABI(asckit_concat4d_params_t);
 ASCKIT_CHECK_ABI(asckit_repeat4d_params_t);
 ASCKIT_CHECK_ABI(asckit_pad4d_params_t);
+ASCKIT_CHECK_ABI(asckit_kquant_params_t);
+ASCKIT_CHECK_ABI(asckit_kquant_id_params_t);
+ASCKIT_CHECK_ABI(asckit_kquant_planar_params_t);
+ASCKIT_CHECK_ABI(asckit_kquant_planar_id_params_t);
+ASCKIT_CHECK_ABI(asckit_dsv4_hc_pre_params_t);
+ASCKIT_CHECK_ABI(asckit_dsv4_hc_post_params_t);
+ASCKIT_CHECK_ABI(asckit_top_k_mask_params_t);
+ASCKIT_CHECK_ABI(asckit_lightning_idx_params_t);
 
 #undef ASCKIT_CHECK_ABI
 #endif

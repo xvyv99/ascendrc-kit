@@ -409,6 +409,75 @@ __aicore__ inline void cont_4d_impl(const asckit_cont4d_params_t& p) {
         return;
     }
 
+    // Fast batched 2D Gather pack path for unaligned small rows (e.g. Qwen3.5 conv_state [3, 6144] nb1=16B!):
+    // Zero scalar UB loops! Turns 6,144 per-row DMAs into ~6 burst DMAs + 6 hardware Gather instructions!
+    if (inner_contig && ne0 > 0u && ne0 <= 64u && p.nb1 >= row_bytes &&
+        ((p.nb1 - row_bytes) <= 65535u) && (p.nb1 < (1u << 20))) {
+        constexpr uint32_t kAlignE = 32u / sizeof(T);
+        constexpr uint32_t kTR     = 512u;
+        const uint32_t row_pad = (ne0 + kAlignE - 1u) & ~(kAlignE - 1u);
+        const uint32_t src_gap = static_cast<uint32_t>(p.nb1 - row_bytes);
+        const uint32_t max_out = ((kTR * ne0) + 63u) & ~63u;
+        AscendC::TPipe ppipe;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> bIn, bOut, bIdx;
+        ppipe.InitBuffer(bIn,  kTR * row_pad * sizeof(T));
+        ppipe.InitBuffer(bOut, max_out * sizeof(T));
+        ppipe.InitBuffer(bIdx, max_out * sizeof(uint32_t));
+        auto ubIn  = bIn.Get<T>();
+        auto ubOut = bOut.Get<T>();
+        auto ubIdx = bIdx.Get<uint32_t>();
+        auto ubIdxI = bIdx.Get<int32_t>();
+        // Build gather index once with 32B-aligned vector Adds chunks (never unaligned UB offset!):
+        {
+            const uint32_t n_b = (ne1 < kTR) ? ne1 : kTR;
+            uint32_t g_rows = 1u;
+            while (((g_rows * ne0 * sizeof(uint32_t)) & 31u) != 0u && g_rows < 8u) g_rows <<= 1u;
+            const uint32_t init_r = (n_b < g_rows) ? n_b : g_rows;
+            __ubuf__ int32_t* pIx = (__ubuf__ int32_t*)ubIdx.GetPhyAddr();
+            for (uint32_t r = 0u; r < init_r; ++r) {
+                for (uint32_t c = 0u; c < ne0; ++c) {
+                    pIx[r * ne0 + c] = static_cast<int32_t>((r * row_pad + c) * sizeof(T));
+                }
+            }
+            AscendC::PipeBarrier<PIPE_ALL>();
+            if (n_b > init_r) {
+                const uint32_t chunk = init_r * ne0;
+                const int32_t step = static_cast<int32_t>(init_r * row_pad * sizeof(T));
+                for (uint32_t r = init_r; r < n_b; r += init_r) {
+                    const uint32_t cnt = ((n_b - r) < init_r ? (n_b - r) : init_r) * ne0;
+                    AscendC::Adds(ubIdxI[r * ne0], ubIdxI[(r - init_r) * ne0], step, (cnt + 7u) & ~7u);
+                    AscendC::PipeBarrier<PIPE_V>();
+                }
+            }
+        }
+        const AscendC::DataCopyPadExtParams<T> pad{false, 0u, 0u, static_cast<T>(0)};
+        uint64_t dst_off = 0;
+        for (uint32_t i3 = 0; i3 < ne3; ++i3) {
+            for (uint32_t i2 = 0; i2 < ne2; ++i2) {
+                const uint64_t base_off = static_cast<uint64_t>(i2) * p.nb2 +
+                                          static_cast<uint64_t>(i3) * p.nb3;
+                for (uint32_t i1 = 0; i1 < ne1; i1 += kTR) {
+                    const uint32_t rn = (ne1 - i1 < kTR) ? (ne1 - i1) : kTR;
+                    AscendC::GlobalTensor<T> gSrc;
+                    gSrc.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(src_base + static_cast<uintptr_t>(base_off + static_cast<uint64_t>(i1) * p.nb1)),
+                                         static_cast<uint64_t>(rn) * (p.nb1 / sizeof(T)));
+                    AscendC::DataCopyPad(ubIn, gSrc[0],
+                                         AscendC::DataCopyExtParams{static_cast<uint16_t>(rn), row_bytes, src_gap, 0u, 0u}, pad);
+                    AscendC::PipeBarrier<PIPE_ALL>();
+                    const uint32_t out_cnt = ((rn * ne0) + 63u) & ~63u;
+                    AscendC::Gather(ubOut, ubIn, ubIdx, 0u, out_cnt);
+                    AscendC::PipeBarrier<PIPE_ALL>();
+                    const uint32_t out_bytes = rn * ne0 * static_cast<uint32_t>(sizeof(T));
+                    AscendC::DataCopyPad(gD[dst_off], ubOut,
+                                         AscendC::DataCopyExtParams{1u, out_bytes, 0u, 0u, 0u});
+                    AscendC::PipeBarrier<PIPE_ALL>();
+                    dst_off += static_cast<uint64_t>(rn) * ne0;
+                }
+            }
+        }
+        return;
+    }
+
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> bBuf;
     pipe.InitBuffer(bBuf, kRowChunk * sizeof(T));
@@ -760,29 +829,131 @@ __aicore__ inline void concat_4d_impl(const asckit_concat4d_params_t& p) {
     gD.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(static_cast<uintptr_t>(p.dst)), total_d);
 
     constexpr uint32_t kAlign = 32u / sizeof(T);
-    for (uint32_t i3 = 0u; i3 < d_ne[3]; ++i3) {
-        for (uint32_t i2 = 0u; i2 < d_ne[2]; ++i2) {
-            for (uint32_t i1 = 0u; i1 < d_ne[1]; ++i1) {
-                const uint64_t d_row = ((static_cast<uint64_t>(i3) * d_ne[2] + i2) * d_ne[1] + i1) * d_ne[0];
-                if (dim == 0u) {
-                    const uint64_t a_row = ((static_cast<uint64_t>(i3) * p.a_ne[2] + i2) * p.a_ne[1] + i1) * p.a_ne[0];
-                    const uint64_t b_row = ((static_cast<uint64_t>(i3) * p.b_ne[2] + i2) * p.b_ne[1] + i1) * p.b_ne[0];
-                    for (uint32_t i0 = 0u; i0 < p.a_ne[0]; ++i0) gD.SetValue(d_row + i0, gA.GetValue(a_row + i0));
-                    for (uint32_t i0 = 0u; i0 < p.b_ne[0]; ++i0) gD.SetValue(d_row + p.a_ne[0] + i0, gB.GetValue(b_row + i0));
-                } else {
-                    const bool use_b = (dim == 1u && i1 >= p.a_ne[1]) ||
-                                       (dim == 2u && i2 >= p.a_ne[2]) ||
-                                       (dim == 3u && i3 >= p.a_ne[3]);
-                    const uint32_t s1 = (use_b && dim == 1u) ? (i1 - p.a_ne[1]) : i1;
-                    const uint32_t s2 = (use_b && dim == 2u) ? (i2 - p.a_ne[2]) : i2;
-                    const uint32_t s3 = (use_b && dim == 3u) ? (i3 - p.a_ne[3]) : i3;
-                    const auto& gS = use_b ? gB : gA;
-                    const uint32_t* sne = use_b ? p.b_ne : p.a_ne;
-                    const uint64_t s_row = ((static_cast<uint64_t>(s3) * sne[2] + s2) * sne[1] + s1) * sne[0];
-                    (void)kAlign;
-                    for (uint32_t i0 = 0u; i0 < d_ne[0]; ++i0) gD.SetValue(d_row + i0, gS.GetValue(s_row + i0));
+    const AscendC::DataCopyPadExtParams<T> pad{false, 0u, 0u, static_cast<T>(0)};
+
+    // Fast batched Gather dim==0 path for small inner dims (e.g. Qwen3.5 conv_state [3,6144] + qkv [1,6144] -> [4,6144]!).
+    // Zero scalar UB loops! ONE hardware Gather merges BOTH A and B per 512-row tile!
+    const uint32_t na = p.a_ne[0];
+    const uint32_t nb = p.b_ne[0];
+    const uint32_t nd = d_ne[0];
+    if (dim == 0u && na <= 32u && nb <= 32u) {
+        constexpr uint32_t kTR = 512u;
+        const uint32_t na_p   = (na + kAlign - 1u) & ~(kAlign - 1u);
+        const uint32_t nb_p   = (nb + kAlign - 1u) & ~(kAlign - 1u);
+        const uint32_t off_b  = kTR * na_p;
+        const uint32_t max_d  = ((kTR * nd) + 63u) & ~63u;
+        const uint64_t n_rows = static_cast<uint64_t>(d_ne[1]) * d_ne[2] * d_ne[3];
+        AscendC::TPipe pipe;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> bAB, bD, bIdx, bStep;
+        pipe.InitBuffer(bAB,   (off_b + kTR * nb_p) * sizeof(T));
+        pipe.InitBuffer(bD,    max_d * sizeof(T));
+        pipe.InitBuffer(bIdx,  max_d * sizeof(uint32_t));
+        pipe.InitBuffer(bStep, 512u * sizeof(int32_t));
+        auto ubAB   = bAB.Get<T>();
+        auto ubA    = ubAB[0];
+        auto ubB    = ubAB[off_b];
+        auto ubD    = bD.Get<T>();
+        auto ubIdx  = bIdx.Get<uint32_t>();
+        auto ubIdxI = bIdx.Get<int32_t>();
+        auto ubStep = bStep.Get<int32_t>();
+        // Build unified gather index once with 32B-aligned vector Add chunks!
+        {
+            const uint32_t n_b = (n_rows < kTR) ? static_cast<uint32_t>(n_rows) : kTR;
+            uint32_t g_rows = 1u;
+            while (((g_rows * nd * sizeof(uint32_t)) & 31u) != 0u && g_rows < 8u) g_rows <<= 1u;
+            const uint32_t init_r = (n_b < g_rows) ? n_b : g_rows;
+            const uint32_t chunk  = init_r * nd;
+            __ubuf__ int32_t* pIx = (__ubuf__ int32_t*)ubIdx.GetPhyAddr();
+            __ubuf__ int32_t* pSt = (__ubuf__ int32_t*)ubStep.GetPhyAddr();
+            for (uint32_t r = 0u; r < init_r; ++r) {
+                for (uint32_t c = 0u; c < na; ++c) {
+                    pIx[r * nd + c] = static_cast<int32_t>((r * na_p + c) * sizeof(T));
+                    pSt[r * nd + c] = static_cast<int32_t>(init_r * na_p * sizeof(T));
+                }
+                for (uint32_t c = 0u; c < nb; ++c) {
+                    pIx[r * nd + na + c] = static_cast<int32_t>((off_b + r * nb_p + c) * sizeof(T));
+                    pSt[r * nd + na + c] = static_cast<int32_t>(init_r * nb_p * sizeof(T));
                 }
             }
+            AscendC::PipeBarrier<PIPE_ALL>();
+            if (n_b > init_r) {
+                for (uint32_t r = init_r; r < n_b; r += init_r) {
+                    const uint32_t rem = (n_b - r) * nd;
+                    const uint32_t csz = (rem < chunk) ? rem : chunk;
+                    AscendC::Add(ubIdxI[r * nd], ubIdxI[(r - init_r) * nd], ubStep, (csz + 7u) & ~7u);
+                    AscendC::PipeBarrier<PIPE_V>();
+                }
+            }
+        }
+        for (uint64_t r0 = 0u; r0 < n_rows; r0 += kTR) {
+            const uint32_t rn = (n_rows - r0 < kTR) ? static_cast<uint32_t>(n_rows - r0) : kTR;
+            AscendC::DataCopyPad(ubA, gA[r0 * na],
+                                 AscendC::DataCopyExtParams{static_cast<uint16_t>(rn), static_cast<uint32_t>(na * sizeof(T)), 0u, 0u, 0u}, pad);
+            AscendC::DataCopyPad(ubB, gB[r0 * nb],
+                                 AscendC::DataCopyExtParams{static_cast<uint16_t>(rn), static_cast<uint32_t>(nb * sizeof(T)), 0u, 0u, 0u}, pad);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            const uint32_t out_cnt = ((rn * nd) + 63u) & ~63u;
+            AscendC::Gather(ubD, ubAB, ubIdx, 0u, out_cnt);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            AscendC::DataCopyPad(gD[r0 * nd], ubD,
+                                 AscendC::DataCopyExtParams{1u, static_cast<uint32_t>(rn * nd * sizeof(T)), 0u, 0u, 0u});
+            AscendC::PipeBarrier<PIPE_ALL>();
+        }
+        return;
+    }
+
+    // Fast DMA path for dim >= 1 (contiguous chunk copies via UB).
+    if (dim >= 1u) {
+        uint64_t inner_a = 1u, inner_b = 1u, outer = 1u;
+        for (uint32_t i = 0u; i <= dim; ++i) { inner_a *= p.a_ne[i]; inner_b *= p.b_ne[i]; }
+        for (uint32_t i = dim + 1u; i < 4u; ++i) outer *= d_ne[i];
+        AscendC::TPipe pipe;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> bBuf;
+        pipe.InitBuffer(bBuf, kRowChunk * sizeof(T));
+        auto ub = bBuf.Get<T>();
+        auto copy_1d = [&](const AscendC::GlobalTensor<T>& src, uint64_t soff, uint64_t doff, uint64_t cnt) __aicore__ {
+            for (uint64_t c0 = 0u; c0 < cnt; c0 += kRowChunk) {
+                const uint32_t cn = (cnt - c0 < kRowChunk) ? static_cast<uint32_t>(cnt - c0) : kRowChunk;
+                AscendC::DataCopyPad(ub, src[soff + c0],
+                                     AscendC::DataCopyExtParams{1u, static_cast<uint32_t>(cn * sizeof(T)), 0u, 0u, 0u}, pad);
+                AscendC::PipeBarrier<PIPE_ALL>();
+                AscendC::DataCopyPad(gD[doff + c0], ub,
+                                     AscendC::DataCopyExtParams{1u, static_cast<uint32_t>(cn * sizeof(T)), 0u, 0u, 0u});
+                AscendC::PipeBarrier<PIPE_ALL>();
+            }
+        };
+        for (uint64_t o = 0u; o < outer; ++o) {
+            const uint64_t doff = o * (inner_a + inner_b);
+            copy_1d(gA, o * inner_a, doff, inner_a);
+            copy_1d(gB, o * inner_b, doff + inner_a, inner_b);
+        }
+        return;
+    }
+
+    // General dim == 0 DMA copy per row.
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> bBuf;
+    pipe.InitBuffer(bBuf, kRowChunk * sizeof(T));
+    auto ub = bBuf.Get<T>();
+    const uint64_t n_rows = static_cast<uint64_t>(d_ne[1]) * d_ne[2] * d_ne[3];
+    for (uint64_t r = 0u; r < n_rows; ++r) {
+        for (uint32_t c0 = 0u; c0 < na; c0 += kRowChunk) {
+            const uint32_t cn = (na - c0 < kRowChunk) ? (na - c0) : kRowChunk;
+            AscendC::DataCopyPad(ub, gA[r * na + c0],
+                                 AscendC::DataCopyExtParams{1u, static_cast<uint32_t>(cn * sizeof(T)), 0u, 0u, 0u}, pad);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            AscendC::DataCopyPad(gD[r * nd + c0], ub,
+                                 AscendC::DataCopyExtParams{1u, static_cast<uint32_t>(cn * sizeof(T)), 0u, 0u, 0u});
+            AscendC::PipeBarrier<PIPE_ALL>();
+        }
+        for (uint32_t c0 = 0u; c0 < nb; c0 += kRowChunk) {
+            const uint32_t cn = (nb - c0 < kRowChunk) ? (nb - c0) : kRowChunk;
+            AscendC::DataCopyPad(ub, gB[r * nb + c0],
+                                 AscendC::DataCopyExtParams{1u, static_cast<uint32_t>(cn * sizeof(T)), 0u, 0u, 0u}, pad);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            AscendC::DataCopyPad(gD[r * nd + na + c0], ub,
+                                 AscendC::DataCopyExtParams{1u, static_cast<uint32_t>(cn * sizeof(T)), 0u, 0u, 0u});
+            AscendC::PipeBarrier<PIPE_ALL>();
         }
     }
 }

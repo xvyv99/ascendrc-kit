@@ -485,4 +485,158 @@ TEST_F(LlmOpsTest, GatedDeltaNetF32ScalarKdaAndGeneric) {
     }
 }
 
+TEST_F(LlmOpsTest, Qwen4HcPrePostTopKMaskAndLightningIndexer) {
+    // 1. DSV4_HC_PRE (ungated + gated)
+    {
+        constexpr int64_t E = 128, HC = 4, NT = 3;
+        auto hX = asckit::test::gen_uniform_f32(E * HC * NT, -1.0f, 1.0f, 101);
+        for (int gated = 0; gated <= 1; ++gated) {
+            const float scale = 0.75f;
+            auto hW = asckit::test::gen_uniform_f32(gated ? (E * HC * NT) : (HC * NT), -1.0f, 1.0f, 102 + gated);
+            std::vector<float> ref(E * NT, 0.0f);
+            for (int64_t t = 0; t < NT; ++t) {
+                for (int64_t i = 0; i < E; ++i) {
+                    double s = 0.0;
+                    for (int64_t h = 0; h < HC; ++h) {
+                        const double xv = hX[(t * HC + h) * E + i];
+                        const double wv = gated
+                            ? (1.0 / (1.0 + std::exp(-double(hW[(t * HC + h) * E + i]))))
+                            : double(hW[t * HC + h]);
+                        s += xv * wv;
+                    }
+                    ref[t * E + i] = static_cast<float>(s * scale);
+                }
+            }
+            asckit::test::GuardedBuffer<float> dX(hX.size()), dW(hW.size()), dD(ref.size());
+            dX.upload(hX); dW.upload(hW);
+            ASSERT_EQ(asckit_llm_dsv4_hc_pre_f32(ctx(), E, HC, NT, scale, gated,
+                                                 dX.data(), dW.data(), dD.data()), ASCKIT_OK);
+            sync();
+            dD.check_guards();
+            asckit::test::expect_allclose(ref.data(), dD.download().data(), ref.size(), 1e-4, 1e-4,
+                                          gated ? "hc_pre_gated" : "hc_pre_ungated");
+        }
+    }
+
+    // 2. DSV4_HC_POST (identity + comb)
+    {
+        constexpr int64_t E = 128, HC = 4, NT = 3;
+        auto hX = asckit::test::gen_uniform_f32(E * NT, -1.0f, 1.0f, 201);
+        auto hR = asckit::test::gen_uniform_f32(E * HC * NT, -1.0f, 1.0f, 202);
+        auto hP = asckit::test::gen_uniform_f32(HC * NT, -1.0f, 1.0f, 203);
+        auto hC = asckit::test::gen_uniform_f32(HC * HC * NT, -1.0f, 1.0f, 204);
+        for (int use_comb = 0; use_comb <= 1; ++use_comb) {
+            std::vector<float> ref(E * HC * NT, 0.0f);
+            for (int64_t t = 0; t < NT; ++t) {
+                for (int64_t idst = 0; idst < HC; ++idst) {
+                    for (int64_t i = 0; i < E; ++i) {
+                        double s = double(hX[t * E + i]) * double(hP[t * HC + idst]);
+                        if (use_comb) {
+                            for (int64_t isrc = 0; isrc < HC; ++isrc) {
+                                s += double(hR[(t * HC + isrc) * E + i]) * double(hC[(t * HC + isrc) * HC + idst]);
+                            }
+                        } else {
+                            s += double(hR[(t * HC + idst) * E + i]);
+                        }
+                        ref[(t * HC + idst) * E + i] = static_cast<float>(s);
+                    }
+                }
+            }
+            asckit::test::GuardedBuffer<float> dX(hX.size()), dR(hR.size()), dP(hP.size()), dC(hC.size()), dD(ref.size());
+            dX.upload(hX); dR.upload(hR); dP.upload(hP); dC.upload(hC);
+            ASSERT_EQ(asckit_llm_dsv4_hc_post_f32(ctx(), E, HC, NT,
+                                                  dX.data(), dR.data(), dP.data(),
+                                                  use_comb ? dC.data() : nullptr, dD.data()), ASCKIT_OK);
+            sync();
+            dD.check_guards();
+            asckit::test::expect_allclose(ref.data(), dD.download().data(), ref.size(), 1e-4, 1e-4,
+                                          use_comb ? "hc_post_comb" : "hc_post_id");
+        }
+    }
+
+    // 3. TOP_K_MASK (F16 with score + blocks + extra)
+    {
+        constexpr int64_t n_kv = 16, ne1 = 2, n_top = 2, n_blk = 2, n_pick = 4, n_extra = 2;
+        std::vector<aclFloat16> hM(n_kv * ne1);
+        for (size_t i = 0; i < hM.size(); ++i) hM[i] = aclFloatToFloat16(static_cast<float>(i + 1) * 0.25f);
+        const std::vector<int32_t> hTopK  = { 0, 2, 1, 3 };
+        const std::vector<float>   hScore = { 1.0f, -INFINITY, 2.0f, 3.0f,  1.0f, 2.0f, -INFINITY, -INFINITY };
+        const std::vector<int32_t> hBlk   = { 0, 1,  2, 3,  4, 5,  6, 7 };
+        const std::vector<int32_t> hExtra = { 14, 15,  13, 15 };
+        const float ninf = -std::numeric_limits<float>::infinity();
+        std::vector<float> ref(n_kv * ne1, ninf);
+        for (int64_t r = 0; r < ne1; ++r) {
+            for (int64_t j = 0; j < n_top; ++j) {
+                const int32_t p = hTopK[r * n_top + j];
+                if (p >= 0 && p < n_pick && hScore[r * n_pick + p] > ninf) {
+                    for (int64_t k = 0; k < n_blk; ++k) {
+                        const int32_t c = hBlk[p * n_blk + k];
+                        ref[r * n_kv + c] = aclFloat16ToFloat(hM[r * n_kv + c]);
+                    }
+                }
+            }
+            for (int64_t j = 0; j < n_extra; ++j) {
+                const int32_t c = hExtra[r * n_extra + j];
+                ref[r * n_kv + c] = aclFloat16ToFloat(hM[r * n_kv + c]);
+            }
+        }
+        asckit::test::GuardedBuffer<aclFloat16> dM(hM.size()), dD(hM.size());
+        asckit::test::GuardedBuffer<int32_t> dTopK(hTopK.size()), dBlk(hBlk.size()), dExtra(hExtra.size());
+        asckit::test::GuardedBuffer<float> dScore(hScore.size());
+        dM.upload(hM); dTopK.upload(hTopK); dScore.upload(hScore); dBlk.upload(hBlk); dExtra.upload(hExtra);
+        ASSERT_EQ(asckit_llm_top_k_mask(ctx(), ACL_FLOAT16, n_kv, ne1, 1, 1, ne1, 1, 1,
+                                        n_top, n_blk, n_pick, n_extra,
+                                        dM.data(), dTopK.data(), dScore.data(), dBlk.data(), dExtra.data(),
+                                        dD.data()), ASCKIT_OK);
+        sync();
+        dD.check_guards();
+        auto got = dD.download();
+        for (size_t i = 0; i < got.size(); ++i) {
+            if (std::isinf(ref[i])) {
+                EXPECT_EQ(static_cast<uint16_t>(got[i]), static_cast<uint16_t>(0xFC00u)) << "idx=" << i;
+            } else {
+                EXPECT_FLOAT_EQ(aclFloat16ToFloat(got[i]), ref[i]) << "idx=" << i;
+            }
+        }
+    }
+
+    // 4. LIGHTNING_INDEXER (E=64 vectorized path, K=F16)
+    {
+        constexpr int64_t E = 64, H = 4, NT = 2, NS = 2, NK = 5;
+        auto hQ  = asckit::test::gen_uniform_f32(E * H * NT * NS, -1.0f, 1.0f, 301);
+        auto hKF = asckit::test::gen_uniform_f32(E * NK * NS, -1.0f, 1.0f, 302);
+        auto hW  = asckit::test::gen_uniform_f32(H * NT * NS, -0.5f, 1.5f, 303);
+        auto hMF = asckit::test::gen_uniform_f32(NK * NT * NS, -2.0f, 0.0f, 304);
+        std::vector<aclFloat16> hKH(hKF.size()), hMH(hMF.size());
+        for (size_t i = 0; i < hKF.size(); ++i) hKH[i] = aclFloatToFloat16(hKF[i]);
+        for (size_t i = 0; i < hMF.size(); ++i) hMH[i] = aclFloatToFloat16(hMF[i]);
+        std::vector<float> ref(NK * NT * NS, 0.0f);
+        for (int64_t s = 0; s < NS; ++s) {
+            for (int64_t t = 0; t < NT; ++t) {
+                for (int64_t ik = 0; ik < NK; ++ik) {
+                    double score = 0.0;
+                    for (int64_t h = 0; h < H; ++h) {
+                        double qk = 0.0;
+                        for (int64_t e = 0; e < E; ++e) {
+                            qk += double(hQ[((s * NT + t) * H + h) * E + e]) *
+                                  double(aclFloat16ToFloat(hKH[(s * NK + ik) * E + e]));
+                        }
+                        if (qk > 0.0) score += qk * double(hW[(s * NT + t) * H + h]);
+                    }
+                    ref[(s * NT + t) * NK + ik] = static_cast<float>(score + aclFloat16ToFloat(hMH[(s * NT + t) * NK + ik]));
+                }
+            }
+        }
+        asckit::test::GuardedBuffer<float> dQ(hQ.size()), dW(hW.size()), dD(ref.size());
+        asckit::test::GuardedBuffer<aclFloat16> dKH(hKH.size()), dMH(hMH.size());
+        dQ.upload(hQ); dKH.upload(hKH); dW.upload(hW); dMH.upload(hMH);
+        ASSERT_EQ(asckit_llm_lightning_indexer_f32(ctx(), E, H, NT, NS, NK, NS, ACL_FLOAT16,
+                                                   dQ.data(), dKH.data(), dW.data(), dMH.data(),
+                                                   dD.data()), ASCKIT_OK);
+        sync();
+        dD.check_guards();
+        asckit::test::expect_allclose(ref.data(), dD.download().data(), ref.size(), 1e-3, 1e-3, "lightning_idx");
+    }
+}
+
 }  // namespace
