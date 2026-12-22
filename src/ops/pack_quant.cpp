@@ -310,4 +310,109 @@ ASCKIT_API asckit_status_t asckit_unpack_q8_0_i8nz_slab1024(int64_t           N,
     return ASCKIT_OK;
 }
 
+ASCKIT_API asckit_status_t asckit_pack_q4_0_i4nz_slab1024(int64_t     N,
+                                                          int64_t     K,
+                                                          const void* src_ggml_q4_0,
+                                                          uint8_t*    dst_qs_i4nz,
+                                                          aclFloat16* dst_scales_nz) {
+    constexpr size_t kQ4BlockBytes = 18;  // 2B fp16 d + 16B packed nibbles
+    if (src_ggml_q4_0 == nullptr || dst_qs_i4nz == nullptr || dst_scales_nz == nullptr ||
+        N <= 0 || K <= 0 || (N % 128) != 0 || (K % 1024) != 0) {
+        return ASCKIT_ERR_INVALID_ARG;
+    }
+    const size_t n_tiles    = static_cast<size_t>(N / 128);
+    const size_t k_slabs    = static_cast<size_t>(K / 1024);
+    const size_t n_blocks_k = static_cast<size_t>(K / 32);
+    const uint8_t* src      = static_cast<const uint8_t*>(src_ggml_q4_0);
+    uint16_t*      sc_dst   = reinterpret_cast<uint16_t*>(dst_scales_nz);
+
+    // qs:     [N/128, K/1024, 2, 8, 128, 32] uint8  (lo=even block, hi=odd block)
+    // scales: [N/128, K/1024, 2, 2, 8, 128]  fp16
+    for (size_t nt = 0; nt < n_tiles; ++nt) {
+        const size_t n0 = nt * 128;
+        for (size_t ks = 0; ks < k_slabs; ++ks) {
+            for (size_t h = 0; h < 2u; ++h) {
+                const size_t h_idx   = (nt * k_slabs + ks) * 2u + h;
+                uint8_t*  qs_half = dst_qs_i4nz + h_idx * (8u * 128u * 32u);
+                uint16_t* sc_half = sc_dst      + h_idx * (2u * 8u * 128u);
+                const size_t blk0 = ks * 32u + h * 16u;
+                for (size_t r = 0; r < 128u; ++r) {
+                    const uint8_t* row_src = src + ((n0 + r) * n_blocks_k + blk0) * kQ4BlockBytes;
+                    for (size_t bp = 0; bp < 8u; ++bp) {
+                        const uint8_t* blk_e = row_src + (2u * bp) * kQ4BlockBytes;
+                        const uint8_t* blk_o = row_src + (2u * bp + 1u) * kQ4BlockBytes;
+                        uint16_t de = 0, do_ = 0;
+                        std::memcpy(&de,  blk_e, sizeof(uint16_t));
+                        std::memcpy(&do_, blk_o, sizeof(uint16_t));
+                        sc_half[bp * 128u + r]          = de;
+                        sc_half[1024u + bp * 128u + r]  = do_;
+                        uint8_t* dst_p = qs_half + (bp * 128u + r) * 32u;
+                        const uint8_t* qe = blk_e + 2;
+                        const uint8_t* qo = blk_o + 2;
+                        for (size_t j = 0; j < 16u; ++j) {
+                            const uint8_t e_lo = qe[j] & 0x0Fu;
+                            const uint8_t e_hi = qe[j] >> 4;
+                            const uint8_t o_lo = qo[j] & 0x0Fu;
+                            const uint8_t o_hi = qo[j] >> 4;
+                            dst_p[j]       = static_cast<uint8_t>(e_lo | (o_lo << 4));
+                            dst_p[j + 16u] = static_cast<uint8_t>(e_hi | (o_hi << 4));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return ASCKIT_OK;
+}
+
+ASCKIT_API asckit_status_t asckit_unpack_q4_0_i4nz_slab1024(int64_t           N,
+                                                            int64_t           K,
+                                                            const uint8_t*    src_qs_i4nz,
+                                                            const aclFloat16* src_scales_nz,
+                                                            void*             dst_ggml_q4_0) {
+    constexpr size_t kQ4BlockBytes = 18;
+    if (src_qs_i4nz == nullptr || src_scales_nz == nullptr || dst_ggml_q4_0 == nullptr ||
+        N <= 0 || K <= 0 || (N % 128) != 0 || (K % 1024) != 0) {
+        return ASCKIT_ERR_INVALID_ARG;
+    }
+    const size_t n_tiles    = static_cast<size_t>(N / 128);
+    const size_t k_slabs    = static_cast<size_t>(K / 1024);
+    const size_t n_blocks_k = static_cast<size_t>(K / 32);
+    const uint16_t* sc_src  = reinterpret_cast<const uint16_t*>(src_scales_nz);
+    uint8_t*        dst     = static_cast<uint8_t*>(dst_ggml_q4_0);
+
+    for (size_t nt = 0; nt < n_tiles; ++nt) {
+        const size_t n0 = nt * 128;
+        for (size_t ks = 0; ks < k_slabs; ++ks) {
+            for (size_t h = 0; h < 2u; ++h) {
+                const size_t h_idx   = (nt * k_slabs + ks) * 2u + h;
+                const uint8_t*  qs_half = src_qs_i4nz + h_idx * (8u * 128u * 32u);
+                const uint16_t* sc_half = sc_src      + h_idx * (2u * 8u * 128u);
+                const size_t blk0 = ks * 32u + h * 16u;
+                for (size_t r = 0; r < 128u; ++r) {
+                    uint8_t* row_dst = dst + ((n0 + r) * n_blocks_k + blk0) * kQ4BlockBytes;
+                    for (size_t bp = 0; bp < 8u; ++bp) {
+                        uint8_t* blk_e = row_dst + (2u * bp) * kQ4BlockBytes;
+                        uint8_t* blk_o = row_dst + (2u * bp + 1u) * kQ4BlockBytes;
+                        uint16_t de  = sc_half[bp * 128u + r];
+                        uint16_t do_ = sc_half[1024u + bp * 128u + r];
+                        std::memcpy(blk_e, &de,  sizeof(uint16_t));
+                        std::memcpy(blk_o, &do_, sizeof(uint16_t));
+                        const uint8_t* src_p = qs_half + (bp * 128u + r) * 32u;
+                        uint8_t* qe = blk_e + 2;
+                        uint8_t* qo = blk_o + 2;
+                        for (size_t j = 0; j < 16u; ++j) {
+                            const uint8_t b0 = src_p[j];
+                            const uint8_t b1 = src_p[j + 16u];
+                            qe[j] = static_cast<uint8_t>((b0 & 0x0Fu) | ((b1 & 0x0Fu) << 4));
+                            qo[j] = static_cast<uint8_t>((b0 >> 4) | (b1 & 0xF0u));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return ASCKIT_OK;
+}
+
 }  // extern "C"

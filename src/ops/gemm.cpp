@@ -491,4 +491,42 @@ ASCKIT_API asckit_status_t asckit_gemv_q8_0_i8nz(asckit_ctx_t      ctx,
     return ASCKIT_OK;
 }
 
+ASCKIT_API asckit_status_t asckit_gemv_q4_0_i4nz(asckit_ctx_t      ctx,
+                                                 int64_t           M,
+                                                 int64_t           N,
+                                                 int64_t           K,
+                                                 const float*      A_f32,
+                                                 const uint8_t*    B_qs_i4nz,
+                                                 const aclFloat16* B_scales_nz,
+                                                 float*            C_f32) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (!dims_fit_u32(M, N, K) || M != 1 || (N % 128) != 0 || (K % 1024) != 0 || K > 8192 ||
+        A_f32 == nullptr || B_qs_i4nz == nullptr || B_scales_nz == nullptr || C_f32 == nullptr) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_gemv_q4_0_i4nz: invalid argument");
+    }
+
+    asckit_status_t st = ctx->ensure_device();
+    if (st != ASCKIT_OK) return st;
+
+    void* stub = nullptr;
+    std::string err;
+    st = ctx->loader.get_entry("gemv_q4", "asckit_k_gemv_q4_0_i4nz", &stub, &err);
+    if (st != ASCKIT_OK) return ctx->fail(st, err);
+
+    asckit_q8_gemm_params_t params{};
+    params.A_f32        = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(A_f32));
+    params.B_qs_i8      = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(B_qs_i4nz));
+    params.B_scales_f16 = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(B_scales_nz));
+    params.C_f32        = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(C_f32));
+    params.M            = static_cast<uint32_t>(M);
+    params.N            = static_cast<uint32_t>(N);
+    params.K            = static_cast<uint32_t>(K);
+
+    int32_t rt_err = 0;
+    st = ctx->loader.launch(stub, 1, &params, sizeof(params), ctx->stream, &rt_err, &err);
+    if (st != ASCKIT_OK) return ctx->fail(st, err, rt_err);
+    return ASCKIT_OK;
+}
+
 }  // extern "C"

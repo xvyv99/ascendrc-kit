@@ -98,6 +98,15 @@ asckit_add_kernel(
 )
 
 asckit_add_kernel(
+    NAME gemv_q4
+    NO_AUTO_SYNC
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gemm/gemv_q4.cpp"
+    ENTRIES
+        asckit_k_gemv_q4_0_i4nz
+        asckit_k_dequant_q4_0_i4nz_to_f16
+)
+
+asckit_add_kernel(
     NAME dequant_q8
     NO_AUTO_SYNC
     SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/common/dequant_q8.cpp"

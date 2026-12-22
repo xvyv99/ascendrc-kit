@@ -137,6 +137,36 @@ ASCKIT_API asckit_status_t asckit_dequant_q8_0_i8nz_to_f16(asckit_ctx_t      ctx
                                                            const aclFloat16* src_scales_nz,
                                                            aclFloat16*       dst_f16_nz);
 
+/* Pack/unpack ggml block_q4_0 [N, K] (N % 128 == 0, K % 1024 == 0) into native INT8 Cube
+ * nibble-paired i4nz-slab1024 SOA layout (0.5625 B/weight):
+ *   qs:     [N/128, K/1024, 2, 8, 128, 32] uint8 (lo=even block q, hi=odd block q, w=q-8)
+ *   scales: [N/128, K/1024, 2, 2, 8, 128]  fp16
+ * and decode GEMV (M == 1, K <= 8192) via native Mmad<int8, int8, int32>.
+ */
+ASCKIT_API asckit_status_t asckit_pack_q4_0_i4nz_slab1024(int64_t     N,
+                                                          int64_t     K,
+                                                          const void* src_ggml_q4_0,
+                                                          uint8_t*    dst_qs_i4nz,
+                                                          aclFloat16* dst_scales_nz);
+ASCKIT_API asckit_status_t asckit_unpack_q4_0_i4nz_slab1024(int64_t           N,
+                                                            int64_t           K,
+                                                            const uint8_t*    src_qs_i4nz,
+                                                            const aclFloat16* src_scales_nz,
+                                                            void*             dst_ggml_q4_0);
+ASCKIT_API asckit_status_t asckit_gemv_q4_0_i4nz(asckit_ctx_t      ctx,
+                                                 int64_t           M,
+                                                 int64_t           N,
+                                                 int64_t           K,
+                                                 const float*      A_f32,
+                                                 const uint8_t*    B_qs_i4nz,
+                                                 const aclFloat16* B_scales_nz,
+                                                 float*            C_f32);
+ASCKIT_API asckit_status_t asckit_dequant_q4_0_i4nz_to_f16(asckit_ctx_t      ctx,
+                                                           int64_t           n_elems,
+                                                           const uint8_t*    src_qs_i4nz,
+                                                           const aclFloat16* src_scales_nz,
+                                                           aclFloat16*       dst_f16_nz);
+
 /* -- Matrix multiplication (C = alpha * op(A) * op(B) + beta * C) ---------- */
 
 /* FP16 GEMM (A: FP16, B: FP16, C: ACL_FLOAT or ACL_FLOAT16).
