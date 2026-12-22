@@ -159,6 +159,7 @@ asckit_add_kernel(
 
 asckit_add_kernel(
     NAME flash_attn
+    NO_AUTO_SYNC
     SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/attention/flash_attn.cpp"
     ENTRIES
         asckit_k_flash_attn_f16kv
