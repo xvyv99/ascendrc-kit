@@ -36,6 +36,7 @@ ASCKIT_API asckit_status_t asckit_core_ewise(asckit_ctx_t      ctx,
     if (b_rows == rows && b_cols == cols)  b_mode = 0;
     else if (b_rows == 1 && b_cols == cols) b_mode = 1;
     else if (b_rows == 1 && b_cols == 1)    b_mode = 2;
+    else if (b_rows == rows && b_cols == 1) b_mode = 3;
     else return ctx->fail(ASCKIT_ERR_UNSUPPORTED, "asckit_core_ewise: unsupported broadcast shape");
 
     asckit_ewise_params_t p{};

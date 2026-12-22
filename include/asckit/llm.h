@@ -221,6 +221,31 @@ ASCKIT_API asckit_status_t asckit_llm_lightning_indexer_f32(asckit_ctx_t      ct
                                                             const aclFloat16* m,
                                                             float*            dst);
 
+/* Vectorized FP32 GEMV (M <= 4, K % 64 == 0, K <= 4096) & row-wise ARGSORT (cols <= 1024). */
+ASCKIT_API asckit_status_t asckit_llm_gemv_f32_f32(asckit_ctx_t ctx,
+                                                   int64_t      M,
+                                                   int64_t      N,
+                                                   int64_t      K,
+                                                   const float* A_f32,
+                                                   const float* B_f32,
+                                                   float*       C_f32);
+
+ASCKIT_API asckit_status_t asckit_llm_argsort_f32(asckit_ctx_t ctx,
+                                                  int64_t      rows,
+                                                  int64_t      cols,
+                                                  int32_t      descending,
+                                                  const float* src_f32,
+                                                  int32_t*     dst_i32);
+
+/* Vectorized exact top-k prefix of argsort (writes only dst[:, 0..top_k-1]). */
+ASCKIT_API asckit_status_t asckit_llm_argsort_topk_f32(asckit_ctx_t ctx,
+                                                       int64_t      rows,
+                                                       int64_t      cols,
+                                                       int32_t      top_k,
+                                                       int32_t      descending,
+                                                       const float* src_f32,
+                                                       int32_t*     dst_i32);
+
 #ifdef __cplusplus
 }  /* extern "C" */
 #endif

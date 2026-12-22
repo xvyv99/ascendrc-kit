@@ -55,6 +55,18 @@ typedef struct asckit_quant_gemm_params {
     uint32_t reserved;
 } asckit_quant_gemm_params_t;
 
+typedef struct asckit_quant_affine_params {
+    uint64_t A;
+    uint64_t B_qs;
+    uint64_t B_scales;
+    uint64_t B_mins;
+    uint64_t C;
+    uint32_t M;
+    uint32_t N;
+    uint32_t K;
+    uint32_t reserved;
+} asckit_quant_affine_params_t;
+
 typedef struct asckit_q4_multi_params {
     uint64_t A_f32;
     uint64_t B_qs[4];

@@ -133,6 +133,60 @@ __aicore__ inline void ewise_impl(const asckit_ewise_params_t& p) {
         return;
     }
 
+    // Column broadcast path: b_mode == 3 (b has shape [rows, 1], one scalar per row).
+    if (p.b_mode == 3) {
+        gB.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(static_cast<uintptr_t>(p.b)), rows);
+        const uint32_t kRowBuf = 256u;
+        AscendC::TPipe pipe;
+        AscendC::TQue<AscendC::QuePosition::VECIN, kBufNum>  qA;
+        AscendC::TQue<AscendC::QuePosition::VECOUT, kBufNum> qD;
+        AscendC::TBuf<AscendC::TPosition::VECCALC>           bCol;
+        pipe.InitBuffer(qA,   kBufNum, kEwiseTileElems * sizeof(T));
+        pipe.InitBuffer(qD,   kBufNum, kEwiseTileElems * sizeof(T));
+        pipe.InitBuffer(bCol, kRowBuf * sizeof(T));
+        auto ubB = bCol.Get<T>();
+
+        for (uint64_t r0 = 0; r0 < rows; r0 += kRowBuf) {
+            const uint32_t rcnt = (rows - r0 < kRowBuf) ? static_cast<uint32_t>(rows - r0) : kRowBuf;
+            load_slice(ubB, gB, r0, rcnt);
+            AscendC::PipeBarrier<PIPE_ALL>();
+
+            for (uint32_t ri = 0; ri < rcnt; ++ri) {
+                const uint64_t r = r0 + ri;
+                const T b_val    = ubB.GetValue(ri);
+                const float sf   = static_cast<float>(b_val);
+                const uint64_t row_off = r * cols;
+                for (uint64_t c0 = 0; c0 < cols; c0 += kEwiseTileElems) {
+                    const uint32_t cnt  = (cols - c0 < kEwiseTileElems) ? static_cast<uint32_t>(cols - c0) : kEwiseTileElems;
+                    const uint32_t cpad = asckit::hw::align_up_u32(cnt, 64u);
+                    auto lA = qA.AllocTensor<T>();
+                    load_slice(lA, gA, row_off + c0, cnt);
+                    qA.EnQue(lA);
+                    lA = qA.template DeQue<T>();
+                    auto lD = qD.AllocTensor<T>();
+                    if (p.op == kOpAdd)      AscendC::Adds(lD, lA, static_cast<T>(sf), cpad);
+                    else if (p.op == kOpSub) AscendC::Adds(lD, lA, static_cast<T>(-sf), cpad);
+                    else if (p.op == kOpMul) AscendC::Muls(lD, lA, static_cast<T>(sf), cpad);
+                    else {
+                        if constexpr (sizeof(T) == 2u) {
+                            AscendC::Duplicate(lD, b_val, cpad);
+                            AscendC::PipeBarrier<PIPE_V>();
+                            AscendC::Div(lD, lA, lD, cpad);
+                        } else {
+                            AscendC::Muls(lD, lA, static_cast<T>(1.0f / sf), cpad);
+                        }
+                    }
+                    qD.EnQue(lD);
+                    qA.FreeTensor(lA);
+                    lD = qD.template DeQue<T>();
+                    store_slice(gD, row_off + c0, lD, cnt);
+                    qD.FreeTensor(lD);
+                }
+            }
+        }
+        return;
+    }
+
     // Row broadcast path: b_mode == 1 (b has shape [1, cols]).
     gB.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(static_cast<uintptr_t>(p.b)), cols);
     const uint32_t kRowChunk = (cols <= kEwiseTileElems) ? static_cast<uint32_t>(cols) : kEwiseTileElems;

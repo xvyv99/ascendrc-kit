@@ -423,6 +423,34 @@ extern "C" __global__ __aicore__ void asckit_k_sum_rows_f32(asckit_norm_params_t
     gOut.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.out_norm)), rows);
 
     AscendC::TPipe pipe;
+    if (cols == 4u) {
+        constexpr uint32_t kTileRows = 1024u;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> bX, bA, bS;
+        pipe.InitBuffer(bX, kTileRows * 4u * sizeof(float));
+        pipe.InitBuffer(bA, kTileRows * 2u * sizeof(float));
+        pipe.InitBuffer(bS, kTileRows * sizeof(float));
+        auto ubX = bX.Get<float>();
+        auto ubA = bA.Get<float>();
+        auto ubS = bS.Get<float>();
+        for (uint32_t r0 = 0u; r0 < rows; r0 += kTileRows) {
+            const uint32_t rn = (rows - r0 < kTileRows) ? (rows - r0) : kTileRows;
+            const uint32_t n4 = asckit::hw::align_up_u32(rn * 4u, 64u);
+            if (rn * 4u < n4) {
+                AscendC::Duplicate(ubX, 0.0f, n4);
+                AscendC::PipeBarrier<PIPE_ALL>();
+            }
+            load_f32(ubX, gX, static_cast<uint64_t>(r0) * 4u, rn * 4u);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            AscendC::PairReduceSum(ubA, ubX, static_cast<int32_t>(n4 / 64u), 64, 1, 1, 8);
+            AscendC::PipeBarrier<PIPE_V>();
+            const uint32_t n2 = asckit::hw::align_up_u32(rn * 2u, 64u);
+            AscendC::PairReduceSum(ubS, ubA, static_cast<int32_t>(n2 / 64u), 64, 1, 1, 8);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            store_f32(gOut, r0, ubS, rn);
+            AscendC::PipeBarrier<PIPE_ALL>();
+        }
+        return;
+    }
     if (is_pow2_ge64(cols)) {
         const uint32_t kTileElems = 8192u;
         const uint32_t rn_max = (kTileElems / cols > 255u) ? 255u : (kTileElems / cols);

@@ -5,6 +5,7 @@
 namespace {
 
 // Quantize one FP32 activation row A[0..K-1] into L1 in exact (kh, [even8, odd8]) order.
+template <bool kOdd = false>
 __aicore__ inline void quantize_a_q4_to_l1(
     const AscendC::GlobalTensor<float>& gA_row,
     const AscendC::LocalTensor<int8_t>& a1,
@@ -64,7 +65,7 @@ __aicore__ inline void quantize_a_q4_to_l1(
         for (uint32_t b = 0u; b < kHalfBlks; ++b) {
             const uint32_t eo  = b & 1u;
             const uint32_t idx = b >> 1u;
-            a_zp_eo[kh * kHalfBlks + eo * kBG + idx] = 8.0f * ubASum.GetValue(b);
+            a_zp_eo[kh * kHalfBlks + eo * kBG + idx] = (kOdd ? 7.5f : 8.0f) * ubASum.GetValue(b);
             AscendC::DataCopy(ubANz[(eo * kBG + idx) * BM * 32u], ubAI8[b * 32u], 32u);
         }
         AscendC::PipeBarrier<PIPE_ALL>();
@@ -97,11 +98,12 @@ __aicore__ inline void wait_q4_stream_flags() {
 
 // Unified 4-engine overlapped Q4_0 i4nz-slab1024 -> int8 C0=32 GEMV worker.
 // Supports either multi-matrix mode (multi != nullptr) or indexed MoE mode (id_p != nullptr).
+template <bool kOdd = false>
 __aicore__ inline void gemv_q4_i4nz_dispatch_impl(
     const asckit_q4_multi_params_t* mp_in,
     const asckit_q4_id_params_t*    id_p) {
     const uint32_t K = mp_in ? mp_in->K : id_p->K;
-    if (K == 0u || (K % 1024u) != 0u || K > 8192u) {
+    if (K == 0u || (K % 512u) != 0u || K > 8192u) {
         return;
     }
     if (mp_in && (mp_in->n_mats == 0u || mp_in->n_mats > 4u)) {
@@ -128,8 +130,7 @@ __aicore__ inline void gemv_q4_i4nz_dispatch_impl(
     constexpr uint32_t kNTB      = 32u;
     constexpr uint16_t nB        = BN / 16u;                     // 8
 
-    const uint32_t nSlabs  = K / kSlab;
-    const uint32_t nHalves = nSlabs * 2u;
+    const uint32_t nHalves = K / 512u;
 
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::A1>  bufA1;
@@ -253,7 +254,7 @@ __aicore__ inline void gemv_q4_i4nz_dispatch_impl(
             const uint64_t a_base = mp_in ? mp_in->A_f32 : (id_p->A_f32 + static_cast<uint64_t>(a_row) * K * sizeof(float));
             AscendC::GlobalTensor<float> gA;
             gA.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(a_base)), K);
-            quantize_a_q4_to_l1(gA, a1, ubScF_0, ubUnp_i8, ubASc, nHalves, a_sc_eo, a_zp_eo);
+            quantize_a_q4_to_l1<kOdd>(gA, a1, ubScF_0, ubUnp_i8, ubASc, nHalves, a_sc_eo, a_zp_eo);
             AscendC::Duplicate(ubMask, static_cast<uint16_t>(0x0F0Fu), 128u);
             AscendC::PipeBarrier<PIPE_V>();
             a_loaded = true;
@@ -506,7 +507,11 @@ extern "C" __global__ __aicore__ void asckit_k_gemv_q4_0_i4nz_multi(asckit_q4_mu
 }
 
 extern "C" __global__ __aicore__ void asckit_k_gemv_q4_0_i4nz_id(asckit_q4_id_params_t p) {
-    gemv_q4_i4nz_dispatch_impl(nullptr, &p);
+    gemv_q4_i4nz_dispatch_impl<false>(nullptr, &p);
+}
+
+extern "C" __global__ __aicore__ void asckit_k_gemv_q4_odd_i4nz_id(asckit_q4_id_params_t p) {
+    gemv_q4_i4nz_dispatch_impl<true>(nullptr, &p);
 }
 
 // Triple-buffered (MTE2 || V || MTE3) pure-vector dequant: Q4_0 i4nz-slab1024 -> FP16 NZ128-slab1024!

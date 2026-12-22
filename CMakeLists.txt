@@ -77,6 +77,7 @@ asckit_add_kernel(
     ENTRIES
         asckit_k_gemv_f16_f32
         asckit_k_gemv_f16_f32_bhead
+        asckit_k_gemv_f32_f32
 )
 
 asckit_add_kernel(
@@ -161,6 +162,19 @@ asckit_add_kernel(
 )
 
 asckit_add_kernel(
+    NAME gemv_i8nz_ext
+    NO_AUTO_SYNC
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/quant/gemv_i8nz_ext.cpp"
+    ENTRIES
+        asckit_k_gemv_q8_0_i8nz_s256
+        asckit_k_gemv_q8_0_i8nz_k8192
+        asckit_k_gemv_q5k_i8nz_affine
+        asckit_k_gemv_q6k_i8nz_s16
+        asckit_k_dequant_q5k_i8nz_to_f16
+        asckit_k_dequant_q6k_i8nz_to_f16
+)
+
+asckit_add_kernel(
     NAME gemv_q4
     NO_AUTO_SYNC
     SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/quant/gemv_q4.cpp"
@@ -168,6 +182,7 @@ asckit_add_kernel(
         asckit_k_gemv_q4_0_i4nz
         asckit_k_gemv_q4_0_i4nz_multi
         asckit_k_gemv_q4_0_i4nz_id
+        asckit_k_gemv_q4_odd_i4nz_id
         asckit_k_dequant_q4_0_i4nz_to_f16
 )
 
@@ -235,6 +250,7 @@ asckit_add_kernel(
         asckit_k_top_k_mask_f16
         asckit_k_top_k_mask_f32
         asckit_k_lightning_indexer_f32
+        asckit_k_argsort_f32
 )
 
 if(ASCKIT_ENABLE_GGML_ADAPTER)
@@ -288,6 +304,7 @@ if(ASCKIT_ENABLE_GGML_ADAPTER)
         src/adapters/ggml/pack_ggml.cpp
         src/adapters/ggml/ggml_ops.cpp
         src/adapters/ggml/kquant_ops.cpp
+        src/adapters/ggml/iq_ops.cpp
     )
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
         set_source_files_properties(src/adapters/ggml/kquant_ops.cpp

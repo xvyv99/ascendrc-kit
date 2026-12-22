@@ -264,4 +264,121 @@ ASCKIT_API asckit_status_t asckit_quant_gemm_q8_i8nz_f16(asckit_ctx_t      ctx,
                              A_f16, B_qs_i8nz, B_scales_nz, C_f32, M, N, K);
 }
 
+ASCKIT_API asckit_status_t asckit_quant_gemv_q8_i8nz_s256(asckit_ctx_t      ctx,
+                                                          int64_t           N,
+                                                          int64_t           K,
+                                                          const float*      A_f32,
+                                                          const int8_t*     B_qs_i8nz,
+                                                          const aclFloat16* B_scales_nz,
+                                                          float*            C_f32) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (!dims_fit_u32(1, N, K) || (N % 128) != 0 || K != 256 ||
+        A_f32 == nullptr || B_qs_i8nz == nullptr || B_scales_nz == nullptr || C_f32 == nullptr) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_quant_gemv_q8_i8nz_s256: invalid argument");
+    }
+    return launch_quant_gemm(ctx, "gemv_i8nz_ext", "asckit_k_gemv_q8_0_i8nz_s256",
+                             A_f32, B_qs_i8nz, B_scales_nz, C_f32, 1, N, K);
+}
+
+ASCKIT_API asckit_status_t asckit_quant_gemv_q5k_i8nz(asckit_ctx_t      ctx,
+                                                      int64_t           N,
+                                                      int64_t           K,
+                                                      const float*      A_f32,
+                                                      const int8_t*     B_qs_i8nz,
+                                                      const aclFloat16* B_scales_nz,
+                                                      const aclFloat16* B_mins_nz,
+                                                      float*            C_f32) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (!dims_fit_u32(1, N, K) || (N % 128) != 0 || ((K % 1024) != 0 && K != 512) || K > 4096 ||
+        A_f32 == nullptr || B_qs_i8nz == nullptr || B_scales_nz == nullptr ||
+        B_mins_nz == nullptr || C_f32 == nullptr) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_quant_gemv_q5k_i8nz: invalid argument");
+    }
+    asckit_quant_affine_params_t p{};
+    p.A        = dev_addr(A_f32);
+    p.B_qs     = dev_addr(B_qs_i8nz);
+    p.B_scales = dev_addr(B_scales_nz);
+    p.B_mins   = dev_addr(B_mins_nz);
+    p.C        = dev_addr(C_f32);
+    p.M        = 1u;
+    p.N        = static_cast<uint32_t>(N);
+    p.K        = static_cast<uint32_t>(K);
+    return launch_bundle(ctx, "gemv_i8nz_ext", "asckit_k_gemv_q5k_i8nz_affine", &p, sizeof(p));
+}
+
+ASCKIT_API asckit_status_t asckit_quant_gemv_q6k_i8nz_s16(asckit_ctx_t      ctx,
+                                                          int64_t           N,
+                                                          int64_t           K,
+                                                          const float*      A_f32,
+                                                          const int8_t*     B_qs_i8nz,
+                                                          const aclFloat16* B_scales_s16_nz,
+                                                          float*            C_f32) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (!dims_fit_u32(1, N, K) || (N % 128) != 0 || (K % 1024) != 0 || K > 4096 ||
+        A_f32 == nullptr || B_qs_i8nz == nullptr || B_scales_s16_nz == nullptr || C_f32 == nullptr) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_quant_gemv_q6k_i8nz_s16: invalid argument");
+    }
+    return launch_quant_gemm(ctx, "gemv_i8nz_ext", "asckit_k_gemv_q6k_i8nz_s16",
+                             A_f32, B_qs_i8nz, B_scales_s16_nz, C_f32, 1, N, K);
+}
+
+ASCKIT_API asckit_status_t asckit_quant_dequant_q5k_i8nz_f16(asckit_ctx_t      ctx,
+                                                             int64_t           N,
+                                                             int64_t           K,
+                                                             const int8_t*     B_qs_i8nz,
+                                                             const aclFloat16* B_scales_nz,
+                                                             const aclFloat16* B_mins_nz,
+                                                             aclFloat16*       dst_f16) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (!dims_fit_u32(1, N, K) || (N % 128) != 0 || ((K % 1024) != 0 && K != 512) ||
+        B_qs_i8nz == nullptr || B_scales_nz == nullptr || B_mins_nz == nullptr || dst_f16 == nullptr) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_quant_dequant_q5k_i8nz_f16: invalid argument");
+    }
+    asckit_quant_affine_params_t p{};
+    p.B_qs     = dev_addr(B_qs_i8nz);
+    p.B_scales = dev_addr(B_scales_nz);
+    p.B_mins   = dev_addr(B_mins_nz);
+    p.C        = dev_addr(dst_f16);
+    p.N        = static_cast<uint32_t>(N);
+    p.K        = static_cast<uint32_t>(K);
+    return launch_bundle(ctx, "gemv_i8nz_ext", "asckit_k_dequant_q5k_i8nz_to_f16", &p, sizeof(p));
+}
+
+ASCKIT_API asckit_status_t asckit_quant_dequant_q6k_i8nz_f16(asckit_ctx_t      ctx,
+                                                             int64_t           N,
+                                                             int64_t           K,
+                                                             const int8_t*     B_qs_i8nz,
+                                                             const aclFloat16* B_scales_s16_nz,
+                                                             aclFloat16*       dst_f16) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (!dims_fit_u32(1, N, K) || (N % 128) != 0 || (K % 1024) != 0 ||
+        B_qs_i8nz == nullptr || B_scales_s16_nz == nullptr || dst_f16 == nullptr) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_quant_dequant_q6k_i8nz_f16: invalid argument");
+    }
+    return launch_quant_gemm(ctx, "gemv_i8nz_ext", "asckit_k_dequant_q6k_i8nz_to_f16",
+                             nullptr, B_qs_i8nz, B_scales_s16_nz, dst_f16, 1, N, K);
+}
+
+ASCKIT_API asckit_status_t asckit_quant_gemv_q8_i8nz_k8192(asckit_ctx_t      ctx,
+                                                           int64_t           N,
+                                                           int64_t           K,
+                                                           const float*      A_f32,
+                                                           const int8_t*     B_qs_i8nz,
+                                                           const aclFloat16* B_scales_nz,
+                                                           float*            C_f32) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (!dims_fit_u32(1, N, K) || (N % 128) != 0 || (K % 1024) != 0 || K > 8192 ||
+        A_f32 == nullptr || B_qs_i8nz == nullptr || B_scales_nz == nullptr || C_f32 == nullptr) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_quant_gemv_q8_i8nz_k8192: invalid argument");
+    }
+    return launch_quant_gemm(ctx, "gemv_i8nz_ext", "asckit_k_gemv_q8_0_i8nz_k8192",
+                             A_f32, B_qs_i8nz, B_scales_nz, C_f32, 1, N, K);
+}
+
 }  // extern "C"

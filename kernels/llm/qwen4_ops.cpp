@@ -469,3 +469,105 @@ extern "C" __global__ __aicore__ void asckit_k_top_k_mask_f16(asckit_top_k_mask_
 extern "C" __global__ __aicore__ void asckit_k_top_k_mask_f32(asckit_top_k_mask_params_t p) {
     top_k_mask_impl<float>(p);
 }
+
+// ---------------------------------------------------------------------------
+// 5. Exact deterministic row-wise ARGSORT (F32 -> I32 indices, cols <= 1024)
+//    op == 0: ascending, op == 1: descending. Ties broken by smaller index.
+//    Targets Qwen4 ffn_moe_argsort [256] (eliminates 40 CPU splits/tok!).
+// ---------------------------------------------------------------------------
+extern "C" __global__ __aicore__ void asckit_k_argsort_f32(asckit_ewise_params_t p) {
+    const uint64_t rows  = p.rows;
+    const uint32_t cols  = static_cast<uint32_t>(p.cols);
+    const bool desc      = (p.op != 0u);
+    const uint32_t top_k = p.b_mode;  // 0 = full sort, >0 = exact top_k prefix (rest unspecified)
+    if (rows == 0u || cols == 0u || cols > 1024u) return;
+
+    AscendC::GlobalTensor<float>   gS;
+    AscendC::GlobalTensor<int32_t> gD;
+    gS.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.a)), rows * cols);
+    gD.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(static_cast<uintptr_t>(p.dst)), rows * cols);
+
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> bVal, bIdx, bTmp, bRes;
+    pipe.InitBuffer(bVal, 1024u * sizeof(float));
+    pipe.InitBuffer(bIdx, 1024u * sizeof(int32_t));
+    pipe.InitBuffer(bTmp, 1024u * sizeof(float));
+    pipe.InitBuffer(bRes, 64u * sizeof(float));
+    auto ubVal = bVal.Get<float>();
+    auto ubIdx = bIdx.Get<int32_t>();
+    auto ubTmp = bTmp.Get<float>();
+    auto ubRes = bRes.Get<float>();
+    auto ubResI = ubRes.template ReinterpretCast<int32_t>();
+    __ubuf__ float*   v = (__ubuf__ float*)ubVal.GetPhyAddr();
+    __ubuf__ int32_t* d = (__ubuf__ int32_t*)ubIdx.GetPhyAddr();
+    const AscendC::DataCopyPadExtParams<float> np{false, 0u, 0u, 0.0f};
+
+    constexpr uint32_t kNInf = 0xFF800000u;
+    constexpr uint32_t kPInf = 0x7F800000u;
+    const float sentinel = desc ? *reinterpret_cast<const float*>(&kNInf)
+                                : *reinterpret_cast<const float*>(&kPInf);
+
+    if (top_k > 0u && top_k <= cols) {
+        for (uint64_t r = 0u; r < rows; ++r) {
+            AscendC::DataCopyPad(ubVal, gS[r * cols],
+                                 AscendC::DataCopyExtParams{1u, cols * 4u, 0u, 0u, 0u}, np);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            for (uint32_t k = 0u; k < top_k; ++k) {
+                if (desc) AscendC::ReduceMax(ubRes, ubVal, ubTmp, static_cast<int32_t>(cols), true);
+                else      AscendC::ReduceMin(ubRes, ubVal, ubTmp, static_cast<int32_t>(cols), true);
+                AscendC::PipeBarrier<PIPE_ALL>();
+                const int32_t idx = ubResI.GetValue(1);
+                d[k] = idx;
+                if (idx >= 0 && static_cast<uint32_t>(idx) < cols) {
+                    v[static_cast<uint32_t>(idx)] = sentinel;
+                }
+                AscendC::PipeBarrier<PIPE_ALL>();
+            }
+            AscendC::DataCopyPad(gD[r * cols], ubIdx,
+                                 AscendC::DataCopyExtParams{1u, top_k * 4u, 0u, 0u, 0u});
+            AscendC::PipeBarrier<PIPE_ALL>();
+        }
+        return;
+    }
+
+    auto comes_before = [&](int32_t ia, int32_t ib) __aicore__ -> bool {
+        const float fa = v[ia];
+        const float fb = v[ib];
+        if (fa != fb) return desc ? (fa > fb) : (fa < fb);
+        return ia < ib;
+    };
+    auto sift_down = [&](uint32_t start, uint32_t end) __aicore__ {
+        uint32_t root = start;
+        while (true) {
+            uint32_t child = root * 2u + 1u;
+            if (child >= end) break;
+            uint32_t worst = root;
+            // Max-heap of "worst" element (i.e. comes_before(worst, child))
+            if (comes_before(d[worst], d[child])) worst = child;
+            if (child + 1u < end && comes_before(d[worst], d[child + 1u])) worst = child + 1u;
+            if (worst == root) break;
+            const int32_t tmp = d[root]; d[root] = d[worst]; d[worst] = tmp;
+            root = worst;
+        }
+    };
+
+    for (uint64_t r = 0u; r < rows; ++r) {
+        AscendC::DataCopyPad(ubVal, gS[r * cols],
+                             AscendC::DataCopyExtParams{1u, cols * 4u, 0u, 0u, 0u}, np);
+        AscendC::PipeBarrier<PIPE_ALL>();
+        for (uint32_t i = 0u; i < cols; ++i) d[i] = static_cast<int32_t>(i);
+        if (cols > 1u) {
+            for (int32_t i = static_cast<int32_t>(cols / 2u) - 1; i >= 0; --i) {
+                sift_down(static_cast<uint32_t>(i), cols);
+            }
+            for (uint32_t end = cols - 1u; end > 0u; --end) {
+                const int32_t tmp = d[0]; d[0] = d[end]; d[end] = tmp;
+                sift_down(0u, end);
+            }
+        }
+        AscendC::PipeBarrier<PIPE_ALL>();
+        AscendC::DataCopyPad(gD[r * cols], ubIdx,
+                             AscendC::DataCopyExtParams{1u, cols * 4u, 0u, 0u, 0u});
+        AscendC::PipeBarrier<PIPE_ALL>();
+    }
+}

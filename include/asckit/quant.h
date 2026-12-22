@@ -114,6 +114,55 @@ ASCKIT_API asckit_status_t asckit_quant_gemm_q8_i8nz_f16(asckit_ctx_t      ctx,
                                                          const aclFloat16* B_scales_nz,
                                                          float*            C_f32);
 
+/* Extended lossless INT8 Cube M==1 GEMVs & prefill dequant helpers. */
+ASCKIT_API asckit_status_t asckit_quant_gemv_q8_i8nz_s256(asckit_ctx_t      ctx,
+                                                          int64_t           N,
+                                                          int64_t           K,
+                                                          const float*      A_f32,
+                                                          const int8_t*     B_qs_i8nz,
+                                                          const aclFloat16* B_scales_nz,
+                                                          float*            C_f32);
+
+ASCKIT_API asckit_status_t asckit_quant_gemv_q8_i8nz_k8192(asckit_ctx_t      ctx,
+                                                           int64_t           N,
+                                                           int64_t           K,
+                                                           const float*      A_f32,
+                                                           const int8_t*     B_qs_i8nz,
+                                                           const aclFloat16* B_scales_nz,
+                                                           float*            C_f32);
+
+ASCKIT_API asckit_status_t asckit_quant_gemv_q5k_i8nz(asckit_ctx_t      ctx,
+                                                      int64_t           N,
+                                                      int64_t           K,
+                                                      const float*      A_f32,
+                                                      const int8_t*     B_qs_i8nz,
+                                                      const aclFloat16* B_scales_nz,
+                                                      const aclFloat16* B_mins_nz,
+                                                      float*            C_f32);
+
+ASCKIT_API asckit_status_t asckit_quant_gemv_q6k_i8nz_s16(asckit_ctx_t      ctx,
+                                                          int64_t           N,
+                                                          int64_t           K,
+                                                          const float*      A_f32,
+                                                          const int8_t*     B_qs_i8nz,
+                                                          const aclFloat16* B_scales_s16_nz,
+                                                          float*            C_f32);
+
+ASCKIT_API asckit_status_t asckit_quant_dequant_q5k_i8nz_f16(asckit_ctx_t      ctx,
+                                                             int64_t           N,
+                                                             int64_t           K,
+                                                             const int8_t*     B_qs_i8nz,
+                                                             const aclFloat16* B_scales_nz,
+                                                             const aclFloat16* B_mins_nz,
+                                                             aclFloat16*       dst_f16);
+
+ASCKIT_API asckit_status_t asckit_quant_dequant_q6k_i8nz_f16(asckit_ctx_t      ctx,
+                                                             int64_t           N,
+                                                             int64_t           K,
+                                                             const int8_t*     B_qs_i8nz,
+                                                             const aclFloat16* B_scales_s16_nz,
+                                                             aclFloat16*       dst_f16);
+
 #ifdef __cplusplus
 }  /* extern "C" */
 #endif

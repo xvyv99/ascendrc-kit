@@ -28,6 +28,25 @@ ASCKIT_API asckit_status_t asckit_ggml_pack_q8_i8nz(int64_t     N,
                                                     int8_t*     dst_qs_i8nz,
                                                     aclFloat16* dst_scales_nz);
 
+ASCKIT_API asckit_status_t asckit_ggml_pack_q8_i8nz_s256(int64_t     N,
+                                                         int64_t     K,
+                                                         const void* src_ggml_q8_0,
+                                                         int8_t*     dst_qs_i8nz,
+                                                         aclFloat16* dst_scales_nz);
+
+ASCKIT_API asckit_status_t asckit_ggml_pack_q5k_i8nz(int64_t     N,
+                                                     int64_t     K,
+                                                     const void* src_ggml_q5_k,
+                                                     int8_t*     dst_qs_i8nz,
+                                                     aclFloat16* dst_scales_nz,
+                                                     aclFloat16* dst_mins_nz);
+
+ASCKIT_API asckit_status_t asckit_ggml_pack_q6k_i8nz_s16(int64_t     N,
+                                                         int64_t     K,
+                                                         const void* src_ggml_q6_k,
+                                                         int8_t*     dst_qs_i8nz,
+                                                         aclFloat16* dst_scales_s16_nz);
+
 ASCKIT_API asckit_status_t asckit_ggml_unpack_q8_i8nz(int64_t           N,
                                                       int64_t           K,
                                                       const int8_t*     src_qs_i8nz,
@@ -205,6 +224,37 @@ ASCKIT_API asckit_status_t asckit_ggml_get_rows_kquant_planar_f32(asckit_ctx_t  
                                                                   aclDataType          idx_dtype,
                                                                   int64_t              n_idx,
                                                                   float*               dst_f32);
+
+/* IQ3_XXS / IQ3_S packing & INT8 Cube MoE MUL_MAT_ID. */
+typedef enum asckit_iq_kind {
+    ASCKIT_IQ_IQ3_XXS = 0,
+    ASCKIT_IQ_IQ3_S   = 1,
+    ASCKIT_IQ_IQ4_XS  = 2,
+} asckit_iq_kind_t;
+
+/* Pack IQ3_XXS (99.89% exact: 60 vs 62) or IQ3_S (100% lossless!) into q4_odd i4nz-slab512 layout.
+ * Requires N % 128 == 0, K % 512 == 0, K <= 8192. */
+ASCKIT_API asckit_status_t asckit_ggml_pack_iq3_i4nz(int32_t     iq_kind,
+                                                     int64_t     N,
+                                                     int64_t     K,
+                                                     const void* src_ggml_iq3,
+                                                     uint8_t*    dst_qs_i4nz,
+                                                     aclFloat16* dst_scales_nz);
+
+ASCKIT_API asckit_status_t asckit_ggml_gemv_q4_odd_i4nz_id(asckit_ctx_t      ctx,
+                                                           int64_t           N,
+                                                           int64_t           K,
+                                                           int64_t           n_expert,
+                                                           int64_t           n_used,
+                                                           int64_t           n_b,
+                                                           int64_t           n_tokens,
+                                                           const float*      A_f32,
+                                                           const uint8_t*    B_qs_base,
+                                                           size_t            b_qs_stride_bytes,
+                                                           const aclFloat16* B_scales_base,
+                                                           size_t            b_sc_stride_elems,
+                                                           const int32_t*    ids_i32,
+                                                           float*            C_f32);
 
 #ifdef __cplusplus
 }  /* extern "C" */

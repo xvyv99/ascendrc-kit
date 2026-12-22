@@ -496,4 +496,68 @@ ASCKIT_API asckit_status_t asckit_llm_lightning_indexer_f32(asckit_ctx_t      ct
     return launch_bundle(ctx, "qwen4_ops", "asckit_k_lightning_indexer_f32", &p, sizeof(p));
 }
 
+ASCKIT_API asckit_status_t asckit_llm_gemv_f32_f32(asckit_ctx_t ctx,
+                                                   int64_t      M,
+                                                   int64_t      N,
+                                                   int64_t      K,
+                                                   const float* A_f32,
+                                                   const float* B_f32,
+                                                   float*       C_f32) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (!A_f32 || !B_f32 || !C_f32 || M <= 0 || M > 16 || N <= 0 || K <= 0 || (K % 64) != 0 || K > 4096) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_llm_gemv_f32_f32: invalid argument");
+    }
+    asckit_gemm_params_t p{};
+    p.A = dev_addr(A_f32);
+    p.B = dev_addr(B_f32);
+    p.C = dev_addr(C_f32);
+    p.M = static_cast<uint32_t>(M);
+    p.N = static_cast<uint32_t>(N);
+    p.K = static_cast<uint32_t>(K);
+    return launch_bundle(ctx, "gemv_f16", "asckit_k_gemv_f32_f32", &p, sizeof(p));
+}
+
+ASCKIT_API asckit_status_t asckit_llm_argsort_f32(asckit_ctx_t ctx,
+                                                  int64_t      rows,
+                                                  int64_t      cols,
+                                                  int32_t      descending,
+                                                  const float* src_f32,
+                                                  int32_t*     dst_i32) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (!src_f32 || !dst_i32 || rows <= 0 || cols <= 0 || cols > 1024) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_llm_argsort_f32: invalid argument");
+    }
+    asckit_ewise_params_t p{};
+    p.a    = dev_addr(src_f32);
+    p.dst  = dev_addr(dst_i32);
+    p.rows = static_cast<uint64_t>(rows);
+    p.cols = static_cast<uint64_t>(cols);
+    p.op   = descending ? 1u : 0u;
+    return launch_bundle(ctx, "qwen4_ops", "asckit_k_argsort_f32", &p, sizeof(p));
+}
+
+ASCKIT_API asckit_status_t asckit_llm_argsort_topk_f32(asckit_ctx_t ctx,
+                                                       int64_t      rows,
+                                                       int64_t      cols,
+                                                       int32_t      top_k,
+                                                       int32_t      descending,
+                                                       const float* src_f32,
+                                                       int32_t*     dst_i32) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (!src_f32 || !dst_i32 || rows <= 0 || cols <= 0 || cols > 1024 || top_k <= 0 || top_k > cols) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_llm_argsort_topk_f32: invalid argument");
+    }
+    asckit_ewise_params_t p{};
+    p.a      = dev_addr(src_f32);
+    p.dst    = dev_addr(dst_i32);
+    p.rows   = static_cast<uint64_t>(rows);
+    p.cols   = static_cast<uint64_t>(cols);
+    p.op     = descending ? 1u : 0u;
+    p.b_mode = static_cast<uint32_t>(top_k);
+    return launch_bundle(ctx, "qwen4_ops", "asckit_k_argsort_f32", &p, sizeof(p));
+}
+
 }  // extern "C"

@@ -5,9 +5,11 @@
 
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -60,9 +62,13 @@ public:
     }
 
     void run(const std::function<void(int)>& fn) {
-        fn_   = &fn;
+        fn_ = &fn;
         done_.store(0, std::memory_order_relaxed);
-        gen_.fetch_add(1, std::memory_order_release);
+        gen_.fetch_add(1, std::memory_order_seq_cst);
+        if (sleeping_.load(std::memory_order_seq_cst) > 0) {
+            std::lock_guard<std::mutex> lk(mu_);
+            cv_.notify_all();
+        }
         fn(0);
         while (done_.load(std::memory_order_acquire) < kWorkers) {
             asm volatile("yield");
@@ -74,7 +80,10 @@ private:
     std::thread th_[kWorkers];
     std::atomic<int> gen_{0};
     std::atomic<int> done_{0};
+    std::atomic<int> sleeping_{0};
     std::atomic<bool> stop_{false};
+    std::mutex mu_;
+    std::condition_variable cv_;
     const std::function<void(int)>* fn_ = nullptr;
 
     HybridPool() {
@@ -86,9 +95,24 @@ private:
                 pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
                 int my_gen = 0;
                 while (!stop_.load(std::memory_order_acquire)) {
+                    int spins = 0;
                     while (gen_.load(std::memory_order_acquire) == my_gen) {
                         if (stop_.load(std::memory_order_acquire)) return;
-                        asm volatile("yield");
+                        if (++spins < 128) {
+                            asm volatile("yield");
+                        } else {
+                            // Spin-then-sleep so idle workers never steal CPU cores from ggml-cpu MoE!
+                            sleeping_.fetch_add(1, std::memory_order_seq_cst);
+                            {
+                                std::unique_lock<std::mutex> lk(mu_);
+                                cv_.wait(lk, [this, my_gen]() {
+                                    return gen_.load(std::memory_order_seq_cst) != my_gen ||
+                                           stop_.load(std::memory_order_seq_cst);
+                                });
+                            }
+                            sleeping_.fetch_sub(1, std::memory_order_seq_cst);
+                            spins = 0;
+                        }
                     }
                     my_gen = gen_.load(std::memory_order_acquire);
                     (*fn_)(w + 1);
@@ -99,7 +123,11 @@ private:
     }
 
     ~HybridPool() {
-        stop_.store(true, std::memory_order_release);
+        stop_.store(true, std::memory_order_seq_cst);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            cv_.notify_all();
+        }
         for (int w = 0; w < kWorkers; ++w) {
             if (th_[w].joinable()) th_[w].join();
         }
