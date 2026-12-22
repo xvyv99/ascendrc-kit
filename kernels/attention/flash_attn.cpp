@@ -45,6 +45,102 @@ __aicore__ inline void pack_nd_to_nz_vec_f16(
     }
 }
 
+// Direct strided UB->L1 ND [rows, cols] -> NZ [cols/16, rows, 16] copy for half.
+// Skips PIPE_V Adds(mask=16) packing completely (runs on MTE3)!
+__aicore__ inline void copy_nd_ub_to_nz_l1_f16(
+    const AscendC::LocalTensor<half>& l1_nz,
+    const AscendC::LocalTensor<half>& ub_nd,
+    uint32_t rows, uint32_t cols) {
+    const uint32_t c_blocks = cols / 16u;
+    const AscendC::DataCopyParams cp{static_cast<uint16_t>(rows), 1u, static_cast<uint16_t>(c_blocks - 1u), 0u};
+    for (uint32_t cb = 0u; cb < c_blocks; ++cb) {
+        AscendC::DataCopy(l1_nz[cb * rows * 16u], ub_nd[cb * 16u], cp);
+    }
+}
+
+// Online softmax + optional O rescale + cast P->FP16 + direct MTE3 ND->NZ copy into l1P.
+__aicore__ inline void fa_softmax_and_pack_p(
+    const AscendC::LocalTensor<float>& ubS,
+    const AscendC::LocalTensor<float>& ubM32,
+    const AscendC::LocalTensor<float>& ubO,
+    const AscendC::LocalTensor<float>& ubMC,
+    const AscendC::LocalTensor<float>& ubLC,
+    const AscendC::LocalTensor<float>& ubMNew,
+    const AscendC::LocalTensor<float>& ubMax,
+    const AscendC::LocalTensor<float>& ubSum,
+    const AscendC::LocalTensor<float>& ubAlpha,
+    const AscendC::LocalTensor<float>& ubBrcb,
+    const AscendC::LocalTensor<half>&  ubP16,
+    const AscendC::LocalTensor<half>&  l1P,
+    const AscendC::BrcbRepeatParams&   brcb_p,
+    const AscendC::BinaryRepeatParams& br_64,
+    const AscendC::BinaryRepeatParams& br_128,
+    uint32_t qn, uint32_t kn, uint32_t kt,
+    bool need_mask,
+    event_t s_ev, event_t p_ev) {
+    constexpr uint32_t BQ = 64u;
+    constexpr uint32_t BK = 64u;
+    constexpr uint32_t kS = BQ * BK;
+
+    if (need_mask) {
+        AscendC::Add(ubS, ubS, ubM32, kS);
+        AscendC::PipeBarrier<PIPE_V>();
+    }
+    if (kn < BK) {
+        AscendC::PipeBarrier<PIPE_ALL>();
+        for (uint32_t r = 0u; r < qn; ++r) {
+            for (uint32_t c = kn; c < BK; ++c) {
+                ubS.SetValue(r * BK + c, -1.0e20f);
+            }
+        }
+        AscendC::PipeBarrier<PIPE_ALL>();
+    }
+
+    AscendC::WholeReduceMax(ubMax, ubS, 64, static_cast<int32_t>(BQ), 1, 1, 8,
+                            AscendC::ReduceOrder::ORDER_ONLY_VALUE);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Max(ubMNew, ubMC, ubMax, 64u);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Sub(ubAlpha, ubMC, ubMNew, 64u);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Maxs(ubAlpha, ubAlpha, -80.0f, 64u);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Exp(ubAlpha, ubAlpha, 64u);
+    AscendC::Brcb(ubBrcb, ubMNew, 8u, brcb_p);
+    AscendC::PipeBarrier<PIPE_V>();
+
+    AscendC::Sub(ubS, ubS, ubBrcb, 64u, static_cast<uint8_t>(BQ), br_64);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Exp(ubS, ubS, kS);
+    AscendC::PipeBarrier<PIPE_V>();
+
+    AscendC::WholeReduceSum(ubSum, ubS, 64, static_cast<int32_t>(BQ), 1, 1, 8);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Mul(ubLC, ubLC, ubAlpha, 64u);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Add(ubLC, ubLC, ubSum, 64u);
+    AscendC::Adds(ubMC, ubMNew, 0.0f, 64u);
+
+    if (kt > 0u) {
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Brcb(ubBrcb, ubAlpha, 8u, brcb_p);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Mul(ubO,      ubO,      ubBrcb, 64u, static_cast<uint8_t>(BQ), br_128);
+        AscendC::Mul(ubO[64u], ubO[64u], ubBrcb, 64u, static_cast<uint8_t>(BQ), br_128);
+    }
+
+    // Cast P->FP16 into ubP16 (wait until previous MTE3 copy from ubP16 has completed).
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+    AscendC::Cast(ubP16, ubS, AscendC::RoundMode::CAST_RINT, kS);
+    AscendC::SetFlag<AscendC::HardEvent::V_S>(s_ev);
+    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE3>(p_ev);
+    copy_nd_ub_to_nz_l1_f16(l1P, ubP16, BQ, BK);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE1>(p_ev);
+}
+
 // Async MTE2 load for full tiles (Nd2NzParams GM->L1 directly); safe padded path for tail rows.
 __aicore__ inline void load_kv_tile_async(
     const AscendC::LocalTensor<half>&  l1_dst,
@@ -437,23 +533,23 @@ extern "C" __global__ __aicore__ void asckit_k_flash_attn_f16kv(flash_attn_param
     AscendC::TBuf<AscendC::TPosition::VECCALC> bO, bPV, bKVD, bNZ, bS, bM16, bM32, bP16;
     AscendC::TBuf<AscendC::TPosition::VECCALC> bMCur, bMNew, bLCur, bMax, bSum, bAlpha, bBrcb, bTmp;
 
-    // L1: 32(Q[2]) + 8(P) + 32(K[2]) + 32(V[2]) = 104 KB << 1 MB.
-    // L0: 32(A2[2]) + 32(B2[2]) + 16(CS) + 32(CO) <= limits.
-    // UB: 64(O[2]) + 32(PV/Q32) + 16(KVD) + 16(NZ) + 16(S) + 8(M16) + 16(M32) + 8(P16) + 4(stats) = 180 KB <= 248 KB.
+    // L1: 32(Q[2]) + 16(P[2]) + 32(K[2]) + 32(V[2]) = 112 KB << 1 MB.
+    // L0: 32(A2[2]) + 32(B2[2]) + 32(CS[2]) + 64(CO[2]) = 96 KB L0C <= 128 KB.
+    // UB: 64(O[2]) + 32(PV/Q32) + 16(KVD) + 16(NZ) + 32(S[2]) + 8(M16) + 16(M32) + 8(P16) + 4(stats) = 196 KB <= 248 KB.
     pipe.InitBuffer(bufQ1,  2 * kQD * sizeof(half));
-    pipe.InitBuffer(bufP1,  kS  * sizeof(half));
+    pipe.InitBuffer(bufP1,  2 * kS  * sizeof(half));
     pipe.InitBuffer(bufK1,  2 * kKD * sizeof(half));
     pipe.InitBuffer(bufV1,  2 * kKD * sizeof(half));
     pipe.InitBuffer(qA2,    2, kQD * sizeof(half));
     pipe.InitBuffer(qB2,    2, kKD * sizeof(half));
-    pipe.InitBuffer(bufCS,  kS  * sizeof(float));
-    pipe.InitBuffer(bufCO,  kQD * sizeof(float));
+    pipe.InitBuffer(bufCS,  2 * kS  * sizeof(float));
+    pipe.InitBuffer(bufCO,  2 * kQD * sizeof(float));
 
     pipe.InitBuffer(bO,     2 * kQD * sizeof(float));
     pipe.InitBuffer(bPV,    kQD * sizeof(float));
     pipe.InitBuffer(bKVD,   kKD * sizeof(half));
     pipe.InitBuffer(bNZ,    kKD * sizeof(half));
-    pipe.InitBuffer(bS,     kS  * sizeof(float));
+    pipe.InitBuffer(bS,     2 * kS  * sizeof(float));
     pipe.InitBuffer(bM16,   kS  * sizeof(half));
     pipe.InitBuffer(bM32,   kS  * sizeof(float));
     pipe.InitBuffer(bP16,   kS  * sizeof(half));
@@ -468,13 +564,16 @@ extern "C" __global__ __aicore__ void asckit_k_flash_attn_f16kv(flash_attn_param
 
     auto l1Q_0 = bufQ1.Get<half>()[0];
     auto l1Q_1 = bufQ1.Get<half>()[kQD];
-    auto l1P   = bufP1.Get<half>();
+    auto l1P_0 = bufP1.Get<half>()[0];
+    auto l1P_1 = bufP1.Get<half>()[kS];
     auto l1K_0 = bufK1.Get<half>()[0];
     auto l1K_1 = bufK1.Get<half>()[kKD];
     auto l1V_0 = bufV1.Get<half>()[0];
     auto l1V_1 = bufV1.Get<half>()[kKD];
-    auto coS   = bufCS.Get<float>();
-    auto coO   = bufCO.Get<float>();
+    auto coS_0 = bufCS.Get<float>()[0];
+    auto coS_1 = bufCS.Get<float>()[kS];
+    auto coO_0 = bufCO.Get<float>()[0];
+    auto coO_1 = bufCO.Get<float>()[kQD];
 
     auto ubO_0   = bO.Get<float>()[0];
     auto ubO_1   = bO.Get<float>()[kQD];
@@ -482,7 +581,8 @@ extern "C" __global__ __aicore__ void asckit_k_flash_attn_f16kv(flash_attn_param
     auto ubQ32   = bPV.Get<float>();  // aliased during prologue (zero overlap!)
     auto ubKVD   = bKVD.Get<half>();
     auto ubNZ    = bNZ.Get<half>();
-    auto ubS     = bS.Get<float>();
+    auto ubS_0   = bS.Get<float>()[0];
+    auto ubS_1   = bS.Get<float>()[kS];
     auto ubM16   = bM16.Get<half>();
     auto ubM32   = bM32.Get<float>();
     auto ubP16   = bP16.Get<half>();
@@ -518,11 +618,15 @@ extern "C" __global__ __aicore__ void asckit_k_flash_attn_f16kv(flash_attn_param
     AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID2);
     AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID3);
     AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE3>(EVENT_ID0);
+    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE3>(EVENT_ID1);
     AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
     AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
     AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID1);
+    AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID2);
+    AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID3);
     AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
     AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
+    AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
 
     for (uint32_t kv = 0; kv < H_kv; ++kv) {
@@ -636,19 +740,15 @@ extern "C" __global__ __aicore__ void asckit_k_flash_attn_f16kv(flash_attn_param
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(kev);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(vev);
 
-                    // Reuse l1K and l1V across all r2_grp Q heads (2x less K/V DMA)!
-                    for (uint32_t g = 0; g < r2_grp; ++g) {
-                        auto l1Q  = g ? l1Q_1  : l1Q_0;
-                        auto ubO  = g ? ubO_1  : ubO_0;
-                        auto ubMC = g ? ubMC_1 : ubMC_0;
-                        auto ubLC = g ? ubLC_1 : ubLC_0;
-
-                        // 1. S = Q_scaled @ K^T (M=64, N=64, K=128)
+                    // Split-phase overlapped GQA pair: overlaps S_1 Cube w/ S_0 Fixpipe,
+                    // softmax(S_1) Vector w/ PV_0 Cube+Fixpipe, and Add(O_0) w/ PV_1 Cube+Fixpipe!
+                    if (r2_grp == 2u) {
+                        // Phase 1: Issue S_0 = Q_0 @ K^T -> coS_0
                         {
                             auto a2 = qA2.template AllocTensor<half>();
                             auto b2 = qB2.template AllocTensor<half>();
                             for (uint16_t mi = 0; mi < mB; ++mi) {
-                                AscendC::LoadData(a2[mi * dB * 256u], l1Q,
+                                AscendC::LoadData(a2[mi * dB * 256u], l1Q_0,
                                                   AscendC::LoadData2DParams(mi, dB, mB, 0, 0, false, 0));
                             }
                             AscendC::LoadData(b2, l1K,
@@ -659,87 +759,61 @@ extern "C" __global__ __aicore__ void asckit_k_flash_attn_f16kv(flash_attn_param
                             AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
                             AscendC::MmadParams mp;
                             mp.m = BQ; mp.n = BK; mp.k = D; mp.cmatrixInitVal = true;
-                            AscendC::Mmad(coS, a2, b2, mp);
+                            AscendC::Mmad(coS_0, a2, b2, mp);
                             qA2.FreeTensor(a2); qB2.FreeTensor(b2);
                         }
                         AscendC::SetFlag<AscendC::HardEvent::M_FIX>(EVENT_ID0);
+
+                        // Phase 2: Issue S_1 = Q_1 @ K^T -> coS_1 (overlaps with coS_0 drain!)
+                        {
+                            auto a2 = qA2.template AllocTensor<half>();
+                            auto b2 = qB2.template AllocTensor<half>();
+                            for (uint16_t mi = 0; mi < mB; ++mi) {
+                                AscendC::LoadData(a2[mi * dB * 256u], l1Q_1,
+                                                  AscendC::LoadData2DParams(mi, dB, mB, 0, 0, false, 0));
+                            }
+                            AscendC::LoadData(b2, l1K,
+                                              AscendC::LoadData2DParams(0, dB * nKB, 1, 0, 0, false, 0));
+                            qA2.EnQue(a2); qB2.EnQue(b2);
+                            a2 = qA2.template DeQue<half>();
+                            b2 = qB2.template DeQue<half>();
+                            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID1);
+                            AscendC::MmadParams mp;
+                            mp.m = BQ; mp.n = BK; mp.k = D; mp.cmatrixInitVal = true;
+                            AscendC::Mmad(coS_1, a2, b2, mp);
+                            qA2.FreeTensor(a2); qB2.FreeTensor(b2);
+                        }
+                        AscendC::SetFlag<AscendC::HardEvent::M_FIX>(EVENT_ID1);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(kev);
+
+                        // Drain S_0 -> ubS_0 and S_1 -> ubS_1
                         AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(EVENT_ID0);
                         AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-                        AscendC::Fixpipe(ubS, coS, fpS);
+                        AscendC::Fixpipe(ubS_0, coS_0, fpS);
                         AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
                         AscendC::SetFlag<AscendC::HardEvent::FIX_S>(EVENT_ID0);
+
+                        AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(EVENT_ID1);
+                        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
+                        AscendC::Fixpipe(ubS_1, coS_1, fpS);
+                        AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID1);
+                        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(EVENT_ID1);
+
+                        // Phase 3: Softmax(S_0) -> l1P_0 (direct MTE3 ND->NZ!)
                         AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(EVENT_ID0);
+                        fa_softmax_and_pack_p(
+                            ubS_0, ubM32, ubO_0, ubMC_0, ubLC_0,
+                            ubMNew, ubMax, ubSum, ubAlpha, ubBrcb,
+                            ubP16, l1P_0, brcb_p, br_64, br_128,
+                            qn, kn, kt, need_mask, EVENT_ID0, EVENT_ID0);
 
-                        if (need_mask) {
-                            AscendC::Add(ubS, ubS, ubM32, kS);
-                            AscendC::PipeBarrier<PIPE_V>();
-                        }
-                        if (kn < BK) {
-                            AscendC::PipeBarrier<PIPE_ALL>();
-                            for (uint32_t r = 0; r < qn; ++r) {
-                                for (uint32_t c = kn; c < BK; ++c) {
-                                    ubS.SetValue(r * BK + c, -1.0e20f);
-                                }
-                            }
-                            AscendC::PipeBarrier<PIPE_ALL>();
-                        }
-
-                        // 2. Pure vector online softmax (ZERO GetValue/SetValue!)
-                        AscendC::WholeReduceMax(ubMax, ubS, 64, static_cast<int32_t>(BQ), 1, 1, 8,
-                                                AscendC::ReduceOrder::ORDER_ONLY_VALUE);
-                        AscendC::PipeBarrier<PIPE_V>();
-                        AscendC::Max(ubMNew, ubMC, ubMax, 64u);
-                        AscendC::PipeBarrier<PIPE_V>();
-                        AscendC::Sub(ubAlpha, ubMC, ubMNew, 64u);
-                        AscendC::PipeBarrier<PIPE_V>();
-                        AscendC::Maxs(ubAlpha, ubAlpha, -80.0f, 64u);
-                        AscendC::PipeBarrier<PIPE_V>();
-                        AscendC::Exp(ubAlpha, ubAlpha, 64u);
-                        AscendC::Brcb(ubBrcb, ubMNew, 8u, brcb_p);
-                        AscendC::PipeBarrier<PIPE_V>();
-
-                        AscendC::Sub(ubS, ubS, ubBrcb, 64u, static_cast<uint8_t>(BQ), br_64);
-                        AscendC::PipeBarrier<PIPE_V>();
-                        AscendC::Maxs(ubS, ubS, -80.0f, kS);
-                        AscendC::PipeBarrier<PIPE_V>();
-                        AscendC::Exp(ubS, ubS, kS);
-                        AscendC::PipeBarrier<PIPE_V>();
-
-                        AscendC::WholeReduceSum(ubSum, ubS, 64, static_cast<int32_t>(BQ), 1, 1, 8);
-                        AscendC::PipeBarrier<PIPE_V>();
-                        AscendC::Mul(ubLC, ubLC, ubAlpha, 64u);
-                        AscendC::PipeBarrier<PIPE_V>();
-                        AscendC::Add(ubLC, ubLC, ubSum, 64u);
-                        AscendC::Adds(ubMC, ubMNew, 0.0f, 64u);
-                        AscendC::PipeBarrier<PIPE_V>();
-
-                        if (kt > 0u) {
-                            AscendC::Brcb(ubBrcb, ubAlpha, 8u, brcb_p);
-                            AscendC::PipeBarrier<PIPE_V>();
-                            AscendC::Mul(ubO,      ubO,      ubBrcb, 64u, static_cast<uint8_t>(BQ), br_128);
-                            AscendC::Mul(ubO[64u], ubO[64u], ubBrcb, 64u, static_cast<uint8_t>(BQ), br_128);
-                        }
-
-                        // 3. Pure PIPE_V P pack -> async UB->L1!
-                        AscendC::Cast(ubP16, ubS, AscendC::RoundMode::CAST_RINT, kS);
-                        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-                        AscendC::PipeBarrier<PIPE_V>();
-                        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
-                        pack_nd_to_nz_vec_f16(ubNZ, ubP16, BQ, BK);
-                        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-                        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-                        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE3>(EVENT_ID0);
-                        AscendC::DataCopy(l1P, ubNZ, kS);
-                        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
-                        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE1>(EVENT_ID0);
-
-                        // 4. PV = P @ V (M=64, N=128, K=64, transB=false!)
+                        // Phase 4: Issue PV_0 = P_0 @ V -> coO_0 & queue Fixpipe to ubPV
                         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE1>(EVENT_ID0);
                         {
                             auto a2 = qA2.template AllocTensor<half>();
                             auto b2 = qB2.template AllocTensor<half>();
                             for (uint16_t mi = 0; mi < mB; ++mi) {
-                                AscendC::LoadData(a2[mi * nKB * 256u], l1P,
+                                AscendC::LoadData(a2[mi * nKB * 256u], l1P_0,
                                                   AscendC::LoadData2DParams(mi, nKB, mB, 0, 0, false, 0));
                             }
                             for (uint16_t ki = 0; ki < nKB; ++ki) {
@@ -750,26 +824,140 @@ extern "C" __global__ __aicore__ void asckit_k_flash_attn_f16kv(flash_attn_param
                             AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE3>(EVENT_ID0);
                             a2 = qA2.template DeQue<half>();
                             b2 = qB2.template DeQue<half>();
-                            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID1);
+                            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID2);
                             AscendC::MmadParams mp;
                             mp.m = BQ; mp.n = D; mp.k = BK; mp.cmatrixInitVal = true;
-                            AscendC::Mmad(coO, a2, b2, mp);
+                            AscendC::Mmad(coO_0, a2, b2, mp);
                             qA2.FreeTensor(a2); qB2.FreeTensor(b2);
                         }
-                        AscendC::SetFlag<AscendC::HardEvent::M_FIX>(EVENT_ID1);
-                        AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(EVENT_ID1);
-                        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
-                        AscendC::Fixpipe(ubPV, coO, fpO);
-                        AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID1);
-                        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(EVENT_ID1);
-                        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(EVENT_ID1);
+                        AscendC::SetFlag<AscendC::HardEvent::M_FIX>(EVENT_ID2);
 
-                        AscendC::Add(ubO, ubO, ubPV, kQD);
+                        // Phase 5: Softmax(S_1) -> l1P_1 (overlaps with PV_0 Cube!)
+                        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(EVENT_ID1);
+                        fa_softmax_and_pack_p(
+                            ubS_1, ubM32, ubO_1, ubMC_1, ubLC_1,
+                            ubMNew, ubMax, ubSum, ubAlpha, ubBrcb,
+                            ubP16, l1P_1, brcb_p, br_64, br_128,
+                            qn, kn, kt, need_mask, EVENT_ID1, EVENT_ID1);
+
+                        // Drain PV_0 -> ubPV while l1P_1 transfers via MTE3!
+                        AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(EVENT_ID2);
+                        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
+                        AscendC::Fixpipe(ubPV, coO_0, fpO);
+                        AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID2);
+                        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(EVENT_ID2);
+
+                        // Phase 6: Issue PV_1 = P_1 @ V -> coO_1 (overlaps with Add(O_0, PV_0)!)
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE1>(EVENT_ID1);
+                        {
+                            auto a2 = qA2.template AllocTensor<half>();
+                            auto b2 = qB2.template AllocTensor<half>();
+                            for (uint16_t mi = 0; mi < mB; ++mi) {
+                                AscendC::LoadData(a2[mi * nKB * 256u], l1P_1,
+                                                  AscendC::LoadData2DParams(mi, nKB, mB, 0, 0, false, 0));
+                            }
+                            for (uint16_t ki = 0; ki < nKB; ++ki) {
+                                AscendC::LoadData(b2[ki * dB * 256u], l1V,
+                                                  AscendC::LoadData2DParams(ki, dB, nKB, 0, 0, true, 0));
+                            }
+                            qA2.EnQue(a2); qB2.EnQue(b2);
+                            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE3>(EVENT_ID1);
+                            a2 = qA2.template DeQue<half>();
+                            b2 = qB2.template DeQue<half>();
+                            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID3);
+                            AscendC::MmadParams mp;
+                            mp.m = BQ; mp.n = D; mp.k = BK; mp.cmatrixInitVal = true;
+                            AscendC::Mmad(coO_1, a2, b2, mp);
+                            qA2.FreeTensor(a2); qB2.FreeTensor(b2);
+                        }
+                        AscendC::SetFlag<AscendC::HardEvent::M_FIX>(EVENT_ID3);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(vev);
+
+                        // Accumulate O_0 += PV_0 while PV_1 runs in Cube!
+                        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(EVENT_ID2);
+                        AscendC::Add(ubO_0, ubO_0, ubPV, kQD);
                         AscendC::PipeBarrier<PIPE_V>();
-                        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
+                        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
+
+                        // Drain PV_1 -> ubPV and accumulate O_1 += PV_1
+                        AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(EVENT_ID3);
+                        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
+                        AscendC::Fixpipe(ubPV, coO_1, fpO);
+                        AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID3);
+                        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(EVENT_ID2);
+                        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(EVENT_ID2);
+                        AscendC::Add(ubO_1, ubO_1, ubPV, kQD);
+                        AscendC::PipeBarrier<PIPE_V>();
+                        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
+                    } else {
+                        // Single-head fallback (odd r2)
+                        {
+                            auto a2 = qA2.template AllocTensor<half>();
+                            auto b2 = qB2.template AllocTensor<half>();
+                            for (uint16_t mi = 0; mi < mB; ++mi) {
+                                AscendC::LoadData(a2[mi * dB * 256u], l1Q_0,
+                                                  AscendC::LoadData2DParams(mi, dB, mB, 0, 0, false, 0));
+                            }
+                            AscendC::LoadData(b2, l1K,
+                                              AscendC::LoadData2DParams(0, dB * nKB, 1, 0, 0, false, 0));
+                            qA2.EnQue(a2); qB2.EnQue(b2);
+                            a2 = qA2.template DeQue<half>();
+                            b2 = qB2.template DeQue<half>();
+                            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
+                            AscendC::MmadParams mp;
+                            mp.m = BQ; mp.n = BK; mp.k = D; mp.cmatrixInitVal = true;
+                            AscendC::Mmad(coS_0, a2, b2, mp);
+                            qA2.FreeTensor(a2); qB2.FreeTensor(b2);
+                        }
+                        AscendC::SetFlag<AscendC::HardEvent::M_FIX>(EVENT_ID0);
+                        AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(EVENT_ID0);
+                        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+                        AscendC::Fixpipe(ubS_0, coS_0, fpS);
+                        AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
+                        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(EVENT_ID0);
+                        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(EVENT_ID0);
+
+                        fa_softmax_and_pack_p(
+                            ubS_0, ubM32, ubO_0, ubMC_0, ubLC_0,
+                            ubMNew, ubMax, ubSum, ubAlpha, ubBrcb,
+                            ubP16, l1P_0, brcb_p, br_64, br_128,
+                            qn, kn, kt, need_mask, EVENT_ID0, EVENT_ID0);
+
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE1>(EVENT_ID0);
+                        {
+                            auto a2 = qA2.template AllocTensor<half>();
+                            auto b2 = qB2.template AllocTensor<half>();
+                            for (uint16_t mi = 0; mi < mB; ++mi) {
+                                AscendC::LoadData(a2[mi * nKB * 256u], l1P_0,
+                                                  AscendC::LoadData2DParams(mi, nKB, mB, 0, 0, false, 0));
+                            }
+                            for (uint16_t ki = 0; ki < nKB; ++ki) {
+                                AscendC::LoadData(b2[ki * dB * 256u], l1V,
+                                                  AscendC::LoadData2DParams(ki, dB, nKB, 0, 0, true, 0));
+                            }
+                            qA2.EnQue(a2); qB2.EnQue(b2);
+                            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE3>(EVENT_ID0);
+                            a2 = qA2.template DeQue<half>();
+                            b2 = qB2.template DeQue<half>();
+                            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID2);
+                            AscendC::MmadParams mp;
+                            mp.m = BQ; mp.n = D; mp.k = BK; mp.cmatrixInitVal = true;
+                            AscendC::Mmad(coO_0, a2, b2, mp);
+                            qA2.FreeTensor(a2); qB2.FreeTensor(b2);
+                        }
+                        AscendC::SetFlag<AscendC::HardEvent::M_FIX>(EVENT_ID2);
+                        AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(EVENT_ID2);
+                        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
+                        AscendC::Fixpipe(ubPV, coO_0, fpO);
+                        AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID2);
+                        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(EVENT_ID2);
+                        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(EVENT_ID2);
+                        AscendC::Add(ubO_0, ubO_0, ubPV, kQD);
+                        AscendC::PipeBarrier<PIPE_V>();
+                        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(kev);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(vev);
                     }
-                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(kev);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(vev);
                 }
 
                 // Normalize & store all r2_grp heads!
@@ -801,10 +989,14 @@ extern "C" __global__ __aicore__ void asckit_k_flash_attn_f16kv(flash_attn_param
     AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID2);
     AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID3);
     AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE3>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE3>(EVENT_ID1);
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
     AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
     AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID1);
+    AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID2);
+    AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID3);
     AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
     AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
+    AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
 }
