@@ -106,10 +106,9 @@ __aicore__ inline void fa_softmax_and_pack_p(
     AscendC::Maxs(ubAlpha, ubAlpha, -80.0f, 64u);
     AscendC::PipeBarrier<PIPE_V>();
     AscendC::Exp(ubAlpha, ubAlpha, 64u);
-    AscendC::Brcb(ubBrcb, ubMNew, 8u, brcb_p);
     AscendC::PipeBarrier<PIPE_V>();
 
-    AscendC::Sub(ubS, ubS, ubBrcb, 64u, static_cast<uint8_t>(BQ), br_64);
+    asckit::vec::sub_row_brc_64_f32(ubS, ubS, ubMNew, BQ);
     AscendC::PipeBarrier<PIPE_V>();
     AscendC::Exp(ubS, ubS, kS);
     AscendC::PipeBarrier<PIPE_V>();
@@ -123,10 +122,7 @@ __aicore__ inline void fa_softmax_and_pack_p(
 
     if (kt > 0u) {
         AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Brcb(ubBrcb, ubAlpha, 8u, brcb_p);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Mul(ubO,      ubO,      ubBrcb, 64u, static_cast<uint8_t>(BQ), br_128);
-        AscendC::Mul(ubO[64u], ubO[64u], ubBrcb, 64u, static_cast<uint8_t>(BQ), br_128);
+        asckit::vec::mul_row_brc_128_f32(ubO, ubO, ubAlpha, BQ);
     }
 
     // Cast P->FP16 into ubP16 (wait until previous MTE3 copy from ubP16 has completed).
@@ -374,9 +370,7 @@ __aicore__ inline void flash_attn_decode_d128(const flash_attn_params_t& p) {
         const uint32_t r64 = el / 64u;
         for (uint32_t g = 0; g < r2; ++g) {
             auto q_vec = ubQ[g * D];
-            for (uint32_t r = 0; r < kn; ++r) {
-                AscendC::Mul(ubProd[r * D], ubKF32[r * D], q_vec, D);
-            }
+            asckit::vec::mul_rows_q_128_f32(ubProd, ubKF32, q_vec, kn);
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::BlockReduceSum(ubRed, ubProd, static_cast<int32_t>(r64), 64, 1, 1, 8);
             AscendC::PipeBarrier<PIPE_V>();
@@ -418,13 +412,11 @@ __aicore__ inline void flash_attn_decode_d128(const flash_attn_params_t& p) {
             l_cur[g] = l_cur[g] * alpha + bsum;
             m_cur[g] = m_new;
 
-            AscendC::Brcb(ubBrcb, ubScore, 8u, brcb_p);
             if (!first_valid) {
                 AscendC::Muls(ubO[g * D], ubO[g * D], alpha, D);
             }
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Mul(ubProd,      ubVF32,      ubBrcb, 64u, static_cast<uint8_t>(kn), br_pv);
-            AscendC::Mul(ubProd[64u], ubVF32[64u], ubBrcb, 64u, static_cast<uint8_t>(kn), br_pv);
+            asckit::vec::mul_row_brc_128_f32(ubProd, ubVF32, ubScore, kn);
             AscendC::PipeBarrier<PIPE_V>();
             if (kn == BK) {
                 AscendC::Add(ubProd[0], ubProd[0], ubProd[32u * D], 32u * D);
@@ -968,10 +960,7 @@ extern "C" __global__ __aicore__ void asckit_k_flash_attn_f16kv(flash_attn_param
                     AscendC::PipeBarrier<PIPE_V>();
                     asckit::vec::reciprocal_nr_f32(ubTmp, ubLC, ubSum, 64u);
                     AscendC::PipeBarrier<PIPE_V>();
-                    AscendC::Brcb(ubBrcb, ubTmp, 8u, brcb_p);
-                    AscendC::PipeBarrier<PIPE_V>();
-                    AscendC::Mul(ubO,      ubO,      ubBrcb, 64u, static_cast<uint8_t>(BQ), br_128);
-                    AscendC::Mul(ubO[64u], ubO[64u], ubBrcb, 64u, static_cast<uint8_t>(BQ), br_128);
+                    asckit::vec::mul_row_brc_128_f32(ubO, ubO, ubTmp, BQ);
                     AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
                     AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
                     for (uint32_t r = 0; r < qn; ++r) {

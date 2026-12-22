@@ -205,41 +205,12 @@ __aicore__ inline void rms_norm_impl(const asckit_norm_params_t& p) {
             AscendC::PipeBarrier<PIPE_V>();
             asckit::vec::rsqrt_nr_f32(ubInvS, ubSum, ubT1, ubT2, srn_pad);
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Brcb(ubBrcb, ubInvS, static_cast<uint8_t>(srn_pad / 8u), brcb_p);
-            AscendC::PipeBarrier<PIPE_V>();
 
             auto lOut = qOut.AllocTensor<float>();
-            const uint32_t c_chunks = cols / 64u;
-            if (cols <= 1024u) {
-                const AscendC::BinaryRepeatParams bp(1, 1, 0,
-                                                     static_cast<uint8_t>(cols / 8u),
-                                                     static_cast<uint8_t>(cols / 8u), 1);
-                for (uint32_t c = 0; c < c_chunks; ++c) {
-                    AscendC::Mul(lOut[c * 64u], lX[c * 64u], ubBrcb, 64u,
-                                 static_cast<uint8_t>(rn), bp);
-                }
-                if (has_w) {
-                    AscendC::PipeBarrier<PIPE_V>();
-                    const AscendC::BinaryRepeatParams wp(1, 1, 1,
-                                                         static_cast<uint8_t>(cols / 8u),
-                                                         static_cast<uint8_t>(cols / 8u), 0);
-                    for (uint32_t c = 0; c < c_chunks; ++c) {
-                        AscendC::Mul(lOut[c * 64u], lOut[c * 64u], ubW[c * 64u], 64u,
-                                     static_cast<uint8_t>(rn), wp);
-                    }
-                }
-            } else {
-                const AscendC::BinaryRepeatParams bp(1, 1, 0, 8, 8, 0);
-                for (uint32_t i = 0; i < rn; ++i) {
-                    AscendC::Mul(lOut[i * cols], lX[i * cols], ubBrcb[i * 8u], 64u,
-                                 static_cast<uint8_t>(c_chunks), bp);
-                }
-                if (has_w) {
-                    AscendC::PipeBarrier<PIPE_V>();
-                    for (uint32_t i = 0; i < rn; ++i) {
-                        AscendC::Mul(lOut[i * cols], lOut[i * cols], ubW, cols);
-                    }
-                }
+            asckit::vec::mul_row_brc_pow2_f32(lOut, lX, ubInvS, cols, rn);
+            if (has_w) {
+                AscendC::PipeBarrier<PIPE_V>();
+                asckit::vec::mul_row_vec_pow2_f32(lOut, lOut, ubW, cols, rn);
             }
             qOut.EnQue(lOut);
             qX.FreeTensor(lX);

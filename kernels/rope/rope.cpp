@@ -229,15 +229,7 @@ extern "C" __global__ __aicore__ void asckit_k_rope_f32(asckit_rope_params_t p) 
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
 
-                AscendC::Mul(ubT0, ubX,       ubCos, 64u, static_cast<uint8_t>(ne1), load_bp);
-                AscendC::Mul(ubT1, ubX[64u],  ubSin, 64u, static_cast<uint8_t>(ne1), load_bp);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Sub(ubD,       ubT0, ubT1,  64u, static_cast<uint8_t>(ne1), store_bp);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Mul(ubT0, ubX,       ubSin, 64u, static_cast<uint8_t>(ne1), load_bp);
-                AscendC::Mul(ubT1, ubX[64u],  ubCos, 64u, static_cast<uint8_t>(ne1), load_bp);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Add(ubD[64u],  ubT0, ubT1,  64u, static_cast<uint8_t>(ne1), store_bp);
+                asckit::vec::neox_rope_d128_f32(ubD, ubX, ubCos, ubSin, ne1);
 
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
@@ -319,31 +311,9 @@ extern "C" __global__ __aicore__ void asckit_k_rope_f32(asckit_rope_params_t p) 
                     auto lD = qD.AllocTensor<float>();
 
                     for (uint32_t ti = 0u; ti < bt; ++ti) {
-                        const uint32_t base  = ti * tok_elems;
-                        const uint32_t tbase = ti * head_half;
-                        const uint32_t cso   = ti * 64u;
-                        AscendC::Mul(ubT0[tbase], lX[base],       lCos[cso], 64u, static_cast<uint8_t>(ne1), load_bp);
-                        AscendC::Mul(ubT1[tbase], lX[base + 64u], lSin[cso], 64u, static_cast<uint8_t>(ne1), load_bp);
-                    }
-                    AscendC::PipeBarrier<PIPE_V>();
-                    for (uint32_t ti = 0u; ti < bt; ++ti) {
-                        const uint32_t base  = ti * tok_elems;
-                        const uint32_t tbase = ti * head_half;
-                        AscendC::Sub(lD[base], ubT0[tbase], ubT1[tbase], 64u, static_cast<uint8_t>(ne1), store_bp);
-                    }
-                    AscendC::PipeBarrier<PIPE_V>();
-                    for (uint32_t ti = 0u; ti < bt; ++ti) {
-                        const uint32_t base  = ti * tok_elems;
-                        const uint32_t tbase = ti * head_half;
-                        const uint32_t cso   = ti * 64u;
-                        AscendC::Mul(ubT0[tbase], lX[base],       lSin[cso], 64u, static_cast<uint8_t>(ne1), load_bp);
-                        AscendC::Mul(ubT1[tbase], lX[base + 64u], lCos[cso], 64u, static_cast<uint8_t>(ne1), load_bp);
-                    }
-                    AscendC::PipeBarrier<PIPE_V>();
-                    for (uint32_t ti = 0u; ti < bt; ++ti) {
-                        const uint32_t base  = ti * tok_elems;
-                        const uint32_t tbase = ti * head_half;
-                        AscendC::Add(lD[base + 64u], ubT0[tbase], ubT1[tbase], 64u, static_cast<uint8_t>(ne1), store_bp);
+                        const uint32_t base = ti * tok_elems;
+                        const uint32_t cso  = ti * 64u;
+                        asckit::vec::neox_rope_d128_f32(lD[base], lX[base], lCos[cso], lSin[cso], ne1);
                     }
 
                     qD.EnQue(lD);
@@ -762,10 +732,8 @@ extern "C" __global__ __aicore__ void asckit_k_rms_norm_rope_f32(asckit_rms_rope
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
 
-        // 1. RMSNorm: x = x * rsqrt(mean(x^2) + eps) * w
-        AscendC::Mul(ubT0, ubX, ubX, tok_elems);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Add(ubT1, ubT0[0], ubT0[kHalfD], kHalfD, static_cast<uint8_t>(ne1), sq_bp);
+        // 1. RMSNorm + NeoX RoPE in 1 zero-mem_bar fused pass (ZERO Brcb, ZERO ubT0/ubT1!).
+        asckit::vec::sq_fold_d128_f32(ubT1, ubX, ne1);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::WholeReduceSum(ubSum, ubT1, kHalfD, static_cast<int32_t>(ne1), 1, 1, 8);
         AscendC::PipeBarrier<PIPE_V>();
@@ -775,25 +743,7 @@ extern "C" __global__ __aicore__ void asckit_k_rms_norm_rope_f32(asckit_rms_rope
         AscendC::PipeBarrier<PIPE_V>();
         asckit::vec::rsqrt_nr_f32(ubRstd, ubSum, ubTmp1, ubTmp2, r_pad);
         AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Brcb(ubBrcb, ubRstd, static_cast<uint8_t>(r_pad / 8u), brcb_p);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Mul(ubX,         ubX,         ubBrcb, kHalfD, static_cast<uint8_t>(ne1), br_128);
-        AscendC::Mul(ubX[kHalfD], ubX[kHalfD], ubBrcb, kHalfD, static_cast<uint8_t>(ne1), br_128);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Mul(ubX,         ubX,         ubW,         kHalfD, static_cast<uint8_t>(ne1), w_bp);
-        AscendC::Mul(ubX[kHalfD], ubX[kHalfD], ubW[kHalfD], kHalfD, static_cast<uint8_t>(ne1), w_bp);
-        AscendC::PipeBarrier<PIPE_V>();
-
-        // 2. NeoX RoPE
-        AscendC::Mul(ubT0, ubX,         ubCos, kHalfD, static_cast<uint8_t>(ne1), load_bp);
-        AscendC::Mul(ubT1, ubX[kHalfD], ubSin, kHalfD, static_cast<uint8_t>(ne1), load_bp);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Sub(ubD, ubT0, ubT1, kHalfD, static_cast<uint8_t>(ne1), store_bp);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Mul(ubT0, ubX,         ubSin, kHalfD, static_cast<uint8_t>(ne1), load_bp);
-        AscendC::Mul(ubT1, ubX[kHalfD], ubCos, kHalfD, static_cast<uint8_t>(ne1), load_bp);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Add(ubD[kHalfD], ubT0, ubT1, kHalfD, static_cast<uint8_t>(ne1), store_bp);
+        asckit::vec::rms_norm_rope_d128_f32(ubD, ubX, ubRstd, ubW, ubCos, ubSin, ne1);
 
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
@@ -883,13 +833,8 @@ extern "C" __global__ __aicore__ void asckit_k_rms_norm_rope_f32(asckit_rms_rope
         lSin = qSin.template DeQue<float>();
         auto lD = qD.AllocTensor<float>();
 
-        // 1. Batched RMSNorm across ALL `brows = bt * ne1` heads in ONE shot!
-        AscendC::Mul(ubT0, lX, lX, bel);
-        AscendC::PipeBarrier<PIPE_V>();
-        for (uint32_t r0 = 0u; r0 < brows; r0 += 255u) {
-            const uint32_t rn = (brows - r0 < 255u) ? (brows - r0) : 255u;
-            AscendC::Add(ubT1[r0 * kHalfD], ubT0[r0 * kD], ubT0[r0 * kD + kHalfD], kHalfD, static_cast<uint8_t>(rn), sq_bp);
-        }
+        // 1. Batched RMSNorm + NeoX RoPE (ZERO Brcb, ZERO mem_bar(VST_VLD)!)
+        asckit::vec::sq_fold_d128_f32(ubT1, lX, brows);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::WholeReduceSum(ubSum, ubT1, kHalfD, static_cast<int32_t>(brows), 1, 1, 8);
         AscendC::PipeBarrier<PIPE_V>();
@@ -899,48 +844,11 @@ extern "C" __global__ __aicore__ void asckit_k_rms_norm_rope_f32(asckit_rms_rope
         AscendC::PipeBarrier<PIPE_V>();
         asckit::vec::rsqrt_nr_f32(ubRstd, ubSum, ubTmp1, ubTmp2, br_pad);
         AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Brcb(ubBrcb, ubRstd, static_cast<uint8_t>(br_pad / 8u), brcb_p);
-        AscendC::PipeBarrier<PIPE_V>();
-        for (uint32_t r0 = 0u; r0 < brows; r0 += 255u) {
-            const uint32_t rn = (brows - r0 < 255u) ? (brows - r0) : 255u;
-            AscendC::Mul(lX[r0 * kD],          lX[r0 * kD],          ubBrcb[r0 * 8u], kHalfD, static_cast<uint8_t>(rn), br_128);
-            AscendC::Mul(lX[r0 * kD + kHalfD], lX[r0 * kD + kHalfD], ubBrcb[r0 * 8u], kHalfD, static_cast<uint8_t>(rn), br_128);
-        }
-        AscendC::PipeBarrier<PIPE_V>();
-        for (uint32_t r0 = 0u; r0 < brows; r0 += 255u) {
-            const uint32_t rn = (brows - r0 < 255u) ? (brows - r0) : 255u;
-            AscendC::Mul(lX[r0 * kD],          lX[r0 * kD],          ubW,         kHalfD, static_cast<uint8_t>(rn), w_bp);
-            AscendC::Mul(lX[r0 * kD + kHalfD], lX[r0 * kD + kHalfD], ubW[kHalfD], kHalfD, static_cast<uint8_t>(rn), w_bp);
-        }
-        AscendC::PipeBarrier<PIPE_V>();
-
-        // 2. Batched NeoX RoPE (3 barriers per batch!)
         for (uint32_t ti = 0u; ti < bt; ++ti) {
-            const uint32_t base  = ti * tok_elems;
-            const uint32_t tbase = ti * head_half;
-            const uint32_t cso   = ti * kHalfD;
-            AscendC::Mul(ubT0[tbase], lX[base],          lCos[cso], kHalfD, static_cast<uint8_t>(ne1), load_bp);
-            AscendC::Mul(ubT1[tbase], lX[base + kHalfD], lSin[cso], kHalfD, static_cast<uint8_t>(ne1), load_bp);
-        }
-        AscendC::PipeBarrier<PIPE_V>();
-        for (uint32_t ti = 0u; ti < bt; ++ti) {
-            const uint32_t base  = ti * tok_elems;
-            const uint32_t tbase = ti * head_half;
-            AscendC::Sub(lD[base], ubT0[tbase], ubT1[tbase], kHalfD, static_cast<uint8_t>(ne1), store_bp);
-        }
-        AscendC::PipeBarrier<PIPE_V>();
-        for (uint32_t ti = 0u; ti < bt; ++ti) {
-            const uint32_t base  = ti * tok_elems;
-            const uint32_t tbase = ti * head_half;
-            const uint32_t cso   = ti * kHalfD;
-            AscendC::Mul(ubT0[tbase], lX[base],          lSin[cso], kHalfD, static_cast<uint8_t>(ne1), load_bp);
-            AscendC::Mul(ubT1[tbase], lX[base + kHalfD], lCos[cso], kHalfD, static_cast<uint8_t>(ne1), load_bp);
-        }
-        AscendC::PipeBarrier<PIPE_V>();
-        for (uint32_t ti = 0u; ti < bt; ++ti) {
-            const uint32_t base  = ti * tok_elems;
-            const uint32_t tbase = ti * head_half;
-            AscendC::Add(lD[base + kHalfD], ubT0[tbase], ubT1[tbase], kHalfD, static_cast<uint8_t>(ne1), store_bp);
+            const uint32_t base = ti * tok_elems;
+            const uint32_t r0   = ti * ne1;
+            const uint32_t cso  = ti * kHalfD;
+            asckit::vec::rms_norm_rope_d128_f32(lD[base], lX[base], ubRstd[r0], ubW, lCos[cso], lSin[cso], ne1);
         }
 
         qD.EnQue(lD);
