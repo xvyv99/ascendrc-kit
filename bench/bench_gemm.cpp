@@ -44,6 +44,7 @@ int main(int argc, char** argv) {
         { 1024, 1024, 1024 },
         { 128,  1024, 1024 },   // Qwen3-0.6B prefill Q/O
         { 128,  3072, 1024 },   // Qwen3-0.6B prefill FFN gate/up
+        { 512,  3072, 1024 },   // Qwen3-0.6B pp=512 FFN gate/up
     };
 
     for (const auto& s : gemm_shapes) {
@@ -72,6 +73,16 @@ int main(int argc, char** argv) {
                                   dBi8.data(), ASCKIT_TRANS, dCi32.data(), ACL_INT32, 1.0f);
         }, 3, 10);
         print_compute_row("gemm_i8_i32_NT", s.M, s.N, s.K, kPeakI8Tops, "TOPS", r3, csv);
+
+        if (s.K % 32 == 0) {
+            asckit::DeviceBuffer<float>      dAf32(static_cast<size_t>(s.M * s.K));
+            asckit::DeviceBuffer<int8_t>     dQs(static_cast<size_t>(s.N * s.K));
+            asckit::DeviceBuffer<aclFloat16> dSc(static_cast<size_t>(s.N * (s.K / 32)));
+            auto rq8 = asckit::bench::run_bench(ctx.get(), [&]() {
+                return asckit_gemm_q8_0_planar(ctx.get(), s.M, s.N, s.K, dAf32.data(), dQs.data(), dSc.data(), dCf32.data());
+            }, 2, 6);
+            print_compute_row("gemm_q8_f32_NT", s.M, s.N, s.K, kPeakFp16Tflops, "TFLOPS", rq8, csv);
+        }
     }
 
     // Decode bandwidth benchmarks (Qwen3-0.6B shapes, M=1).

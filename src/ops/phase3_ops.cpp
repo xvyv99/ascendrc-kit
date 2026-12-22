@@ -424,6 +424,37 @@ ASCKIT_API asckit_status_t asckit_get_rows_q8_0_planar(asckit_ctx_t      ctx,
     return launch_bundle(ctx, "embedding_kv", "asckit_k_get_rows_q8_0_planar", &p, sizeof(p));
 }
 
+ASCKIT_API asckit_status_t asckit_get_rows_f16_nz128(asckit_ctx_t      ctx,
+                                                     const aclFloat16* src_nz,
+                                                     int64_t           src_rows,
+                                                     int64_t           cols,
+                                                     const void*       idx,
+                                                     aclDataType       idx_dtype,
+                                                     int64_t           n_idx,
+                                                     float*            dst_f32) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (src_nz == nullptr || idx == nullptr || dst_f32 == nullptr ||
+        !fits_u32(src_rows) || !fits_u32(cols) || !fits_u32(n_idx) ||
+        (src_rows % 128) != 0 || (cols % 1024) != 0) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_get_rows_f16_nz128: invalid argument");
+    }
+    if (n_idx == 0 || cols == 0) return ASCKIT_OK;
+    if (idx_dtype != ACL_INT32 && idx_dtype != ACL_INT64) {
+        return ctx->fail(ASCKIT_ERR_UNSUPPORTED, "asckit_get_rows_f16_nz128: idx_dtype must be INT32 or INT64");
+    }
+
+    asckit_rows_params_t p{};
+    p.src        = dev_addr(src_nz);
+    p.idx        = dev_addr(idx);
+    p.dst        = dev_addr(dst_f32);
+    p.src_rows   = static_cast<uint32_t>(src_rows);
+    p.cols       = static_cast<uint32_t>(cols);
+    p.n_idx      = static_cast<uint32_t>(n_idx);
+    p.idx_is_i64 = (idx_dtype == ACL_INT64) ? 1u : 0u;
+    return launch_bundle(ctx, "embedding_kv", "asckit_k_get_rows_f16_nz128", &p, sizeof(p));
+}
+
 ASCKIT_API asckit_status_t asckit_set_rows(asckit_ctx_t ctx,
                                            aclDataType  dtype,
                                            const void*  src,
@@ -457,6 +488,31 @@ ASCKIT_API asckit_status_t asckit_set_rows(asckit_ctx_t ctx,
     p.idx_is_i64 = (idx_dtype == ACL_INT64) ? 1u : 0u;
     const char* entry = (dtype == ACL_FLOAT) ? "asckit_k_set_rows_f32" : "asckit_k_set_rows_f16";
     return launch_bundle(ctx, "embedding_kv", entry, &p, sizeof(p));
+}
+
+ASCKIT_API asckit_status_t asckit_set_rows_f16_transpose_2d(asckit_ctx_t      ctx,
+                                                            const aclFloat16* src,
+                                                            aclFloat16*       dst,
+                                                            int64_t           T_len,
+                                                            int64_t           S,
+                                                            int64_t           pos0,
+                                                            int64_t           row_stride) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (src == nullptr || dst == nullptr || pos0 < 0 || row_stride <= 0 ||
+        !fits_u32(T_len) || !fits_u32(S) || !fits_u32(row_stride)) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_set_rows_f16_transpose_2d: invalid argument");
+    }
+    if (T_len == 0 || S == 0) return ASCKIT_OK;
+
+    asckit_rows_params_t p{};
+    p.src      = dev_addr(src);
+    p.idx      = static_cast<uint64_t>(pos0);
+    p.dst      = dev_addr(dst);
+    p.src_rows = static_cast<uint32_t>(T_len);
+    p.cols     = static_cast<uint32_t>(S);
+    p.dst_rows = static_cast<uint32_t>(row_stride);
+    return launch_bundle(ctx, "embedding_kv", "asckit_k_set_rows_f16_transpose_2d", &p, sizeof(p));
 }
 
 ASCKIT_API asckit_status_t asckit_cont_4d(asckit_ctx_t           ctx,

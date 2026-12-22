@@ -258,6 +258,41 @@ TEST_F(Phase3Test, GluF32AndF16) {
     }
 }
 
+TEST_F(Phase3Test, ActivationsExtremeRangeNoNaN) {
+    // Regression test for real Qwen3-0.6B activations (e.g. ffn_gate-27 = -150.2)
+    // where exp(-x) overflows FP32 and reciprocal_nr_f32(+inf) used to produce NaN.
+    constexpr int64_t n = 128;
+    std::vector<float> hG(n), hU(n, 2.5f);
+    for (int64_t i = 0; i < n; ++i) {
+        hG[i] = -250.0f + static_cast<float>(i) * (500.0f / static_cast<float>(n - 1));
+    }
+    asckit::test::GuardedBuffer<float> dG(n), dU(n), dD(n);
+    dG.upload(hG);
+    dU.upload(hU);
+
+    for (auto uop : { ASCKIT_UNARY_SIGMOID, ASCKIT_UNARY_TANH, ASCKIT_UNARY_SILU, ASCKIT_UNARY_GELU }) {
+        ASSERT_EQ(asckit_unary_math(ctx(), uop, ACL_FLOAT, dG.data(), dD.data(), n), ASCKIT_OK);
+        sync();
+        auto got = dD.download();
+        for (int64_t i = 0; i < n; ++i) {
+            ASSERT_TRUE(std::isfinite(got[i])) << "unary op=" << uop << " i=" << i << " x=" << hG[i];
+            const float r = ref_unary(uop, hG[i]);
+            EXPECT_NEAR(got[i], r, 5e-4f + 1e-4f * std::abs(r));
+        }
+    }
+    for (auto gop : { ASCKIT_GLU_SWIGLU, ASCKIT_GLU_GEGLU }) {
+        const auto act = (gop == ASCKIT_GLU_SWIGLU) ? ASCKIT_UNARY_SILU : ASCKIT_UNARY_GELU;
+        ASSERT_EQ(asckit_glu(ctx(), gop, ACL_FLOAT, dG.data(), dU.data(), dD.data(), n), ASCKIT_OK);
+        sync();
+        auto got = dD.download();
+        for (int64_t i = 0; i < n; ++i) {
+            ASSERT_TRUE(std::isfinite(got[i])) << "glu op=" << gop << " i=" << i << " x=" << hG[i];
+            const float r = ref_unary(act, hG[i]) * hU[i];
+            EXPECT_NEAR(got[i], r, 1e-3f + 1e-4f * std::abs(r));
+        }
+    }
+}
+
 // -- Normalization -----------------------------------------------------------
 
 TEST_F(Phase3Test, RmsNormAndAddRmsNormF32) {
@@ -417,7 +452,7 @@ TEST_F(Phase3Test, RopeF32NormalNeoxFreqFactorsAndYarn) {
             float f = tc.freq_scale * te;
             if (tc.ext_factor != 0.0f) {
                 const float denom = std::max(0.001f, c1 - c0);
-                float y = std::clamp((float(i * 2) - c0) / denom, 0.0f, 1.0f);
+                float y = std::clamp((float(i) - c0) / denom, 0.0f, 1.0f);
                 const float mix = (1.0f - y) * tc.ext_factor;
                 f = tc.freq_scale * te * (1.0f - mix) + te * mix;
             }
@@ -425,7 +460,7 @@ TEST_F(Phase3Test, RopeF32NormalNeoxFreqFactorsAndYarn) {
             cur *= theta_scale;
         }
         float mscale = tc.attn_factor;
-        if (tc.ext_factor != 0.0f && tc.freq_scale < 1.0f) {
+        if (tc.ext_factor != 0.0f) {
             mscale *= (1.0f + 0.1f * std::log(1.0f / tc.freq_scale));
         }
 
@@ -472,9 +507,9 @@ TEST_F(Phase3Test, RopeF32NormalNeoxFreqFactorsAndYarn) {
 // -- Softmax -----------------------------------------------------------------
 
 TEST_F(Phase3Test, SoftmaxF32MaskModesAndSizes) {
-    for (int64_t cols : { 1LL, 63LL, 64LL, 128LL, 512LL, 1024LL, 4096LL, 8192LL }) {
-        const int64_t rows = (cols >= 4096) ? 3 : 8;
-        const int64_t mask_rows = (rows >= 4) ? 2 : 1;
+    for (int64_t cols : { 1LL, 63LL, 64LL, 128LL, 256LL, 512LL, 1024LL, 4096LL, 8192LL }) {
+        const int64_t rows = (cols >= 4096) ? 3 : ((cols == 256) ? 80 : 8);
+        const int64_t mask_rows = (cols == 256) ? 5 : ((rows >= 4) ? 2 : 1);
         const size_t n = static_cast<size_t>(rows * cols);
         const size_t nm = static_cast<size_t>(mask_rows * cols);
         const float scale = 0.0883883476f;  // 1/sqrt(128)
@@ -525,10 +560,16 @@ TEST_F(Phase3Test, SoftmaxF32MaskModesAndSizes) {
 // -- Embedding / KV Cache / Contiguous 4D ------------------------------------
 
 TEST_F(Phase3Test, GetRowsAndSetRows) {
-    for (int64_t cols : { 17LL, 64LL, 128LL, 1024LL }) {
-        const int64_t src_rows = 32;
-        const int64_t n_idx = 7;
-        const std::vector<int32_t> idx32 = { 0, 5, 31, 2, 17, 5, 11 };
+    for (int64_t cols : { 1LL, 17LL, 64LL, 128LL, 1024LL }) {
+        const int64_t src_rows = (cols == 1) ? 256 : 32;
+        const int64_t n_idx = (cols == 1) ? 65 : 7;
+        std::vector<int32_t> idx32;
+        if (cols == 1) {
+            idx32.resize(static_cast<size_t>(n_idx));
+            for (int64_t i = 0; i < n_idx; ++i) idx32[i] = static_cast<int32_t>((i * 37 + 13) % src_rows);
+        } else {
+            idx32 = { 0, 5, 31, 2, 17, 5, 11 };
+        }
         std::vector<int64_t> idx64(idx32.begin(), idx32.end());
 
         auto hSrcF = asckit::test::gen_uniform_f32(static_cast<size_t>(src_rows * cols), -5.0f, 5.0f, 1301);
@@ -675,6 +716,59 @@ TEST_F(Phase3Test, Cont4dPermutedF32AndF16) {
     dDstH.check_guards();
     asckit::test::expect_allclose(refF.data(), dDstF.download().data(), total, 0.0, 0.0, "cont4d_f32");
     asckit::test::expect_allclose(refH.data(), to_f32(dDstH.download()).data(), total, 0.0, 0.0, "cont4d_f16");
+}
+
+TEST_F(Phase3Test, SetRowsTransposedVCacheF16) {
+    // Matches Qwen3-0.6B pp128 transposed V-cache update: S=1024, T=128, kv_size=512.
+    const int64_t S = 1024, T = 128, kv_size = 512;
+    const int64_t n_idx = S * T;
+    const int64_t dst_rows = S * kv_size;
+    std::vector<int64_t> hIdx(static_cast<size_t>(n_idx));
+    for (int64_t t = 0; t < T; ++t) {
+        for (int64_t d = 0; d < S; ++d) {
+            hIdx[t * S + d] = d * kv_size + t;
+        }
+    }
+    auto hSrc = asckit::test::gen_uniform_f16(static_cast<size_t>(n_idx), -1.0f, 1.0f, 1601);
+    std::vector<aclFloat16> hDstInit(static_cast<size_t>(dst_rows), aclFloatToFloat16(0.0f));
+
+    asckit::test::GuardedBuffer<aclFloat16> dSrc(static_cast<size_t>(n_idx)), dDst(static_cast<size_t>(dst_rows));
+    asckit::test::GuardedBuffer<int64_t> dIdx(static_cast<size_t>(n_idx));
+    dSrc.upload(hSrc);
+    dDst.upload(hDstInit);
+    dIdx.upload(hIdx);
+
+    ASSERT_EQ(asckit_set_rows(ctx(), ACL_FLOAT16, dSrc.data(), dIdx.data(), ACL_INT64,
+                              n_idx, dDst.data(), dst_rows, 1), ASCKIT_OK);
+    sync();
+    dDst.check_guards();
+    auto got = dDst.download();
+    for (int64_t t = 0; t < T; ++t) {
+        for (int64_t d = 0; d < S; ++d) {
+            ASSERT_EQ(aclFloat16ToFloat(got[d * kv_size + t]), aclFloat16ToFloat(hSrc[t * S + d]))
+                << "mismatch at t=" << t << " d=" << d;
+        }
+    }
+
+    // Also test dedicated zero-verify 2D transpose fast path!
+    std::vector<aclFloat16> hZero(static_cast<size_t>(dst_rows), aclFloatToFloat16(0.0f));
+    dDst.upload(hZero);
+    ASSERT_EQ(asckit_set_rows_f16_transpose_2d(ctx(), dSrc.data(), dDst.data(), T, S, 0, kv_size), ASCKIT_OK);
+    sync();
+    dDst.check_guards();
+    got = dDst.download();
+    for (int64_t t = 0; t < T; ++t) {
+        for (int64_t d = 0; d < S; ++d) {
+            ASSERT_EQ(aclFloat16ToFloat(got[d * kv_size + t]), aclFloat16ToFloat(hSrc[t * S + d]))
+                << "fast2d mismatch at t=" << t << " d=" << d;
+        }
+    }
+
+    // Time 10 iterations of fast 2D transpose.
+    for (int it = 0; it < 10; ++it) {
+        ASSERT_EQ(asckit_set_rows_f16_transpose_2d(ctx(), dSrc.data(), dDst.data(), T, S, 0, kv_size), ASCKIT_OK);
+    }
+    sync();
 }
 
 }  // namespace

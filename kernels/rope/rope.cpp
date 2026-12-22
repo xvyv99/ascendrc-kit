@@ -247,7 +247,7 @@ extern "C" __global__ __aicore__ void asckit_k_rope_f32(asckit_rope_params_t p) 
             float inv_f = p.freq_scale * theta_extrap;
             if (p.ext_factor != 0.0f) {
                 const float denom = (corr_dims1 - corr_dims0 > 0.001f) ? (corr_dims1 - corr_dims0) : 0.001f;
-                float y = (static_cast<float>(static_cast<int32_t>(i * 2u)) - corr_dims0) / denom;
+                float y = (static_cast<float>(static_cast<int32_t>(i)) - corr_dims0) / denom;
                 y = (y < 0.0f) ? 0.0f : ((y > 1.0f) ? 1.0f : y);
                 const float ramp_mix = (1.0f - y) * p.ext_factor;
                 inv_f = p.freq_scale * theta_extrap * (1.0f - ramp_mix) + theta_extrap * ramp_mix;
@@ -256,7 +256,7 @@ extern "C" __global__ __aicore__ void asckit_k_rope_f32(asckit_rope_params_t p) 
             cur_extrap *= theta_scale;
         }
         float mscale = p.attn_factor;
-        if (p.ext_factor != 0.0f && p.freq_scale < 1.0f) {
+        if (p.ext_factor != 0.0f) {
             ubTmp.SetValue(0, 1.0f / p.freq_scale);
             AscendC::PipeBarrier<PIPE_ALL>();
             AscendC::Ln(ubTmp, ubTmp, 64u);
@@ -402,7 +402,7 @@ extern "C" __global__ __aicore__ void asckit_k_rope_f32(asckit_rope_params_t p) 
         float inv_f = p.freq_scale * theta_extrap;
         if (p.ext_factor != 0.0f) {
             const float denom = (corr_dims1 - corr_dims0 > 0.001f) ? (corr_dims1 - corr_dims0) : 0.001f;
-            float y = (static_cast<float>(static_cast<int32_t>(i * 2u)) - corr_dims0) / denom;
+            float y = (static_cast<float>(static_cast<int32_t>(i)) - corr_dims0) / denom;
             y = (y < 0.0f) ? 0.0f : ((y > 1.0f) ? 1.0f : y);
             const float ramp_mix = (1.0f - y) * p.ext_factor;
             inv_f = p.freq_scale * theta_extrap * (1.0f - ramp_mix) + theta_extrap * ramp_mix;
@@ -412,7 +412,7 @@ extern "C" __global__ __aicore__ void asckit_k_rope_f32(asckit_rope_params_t p) 
     }
 
     float mscale = p.attn_factor;
-    if (p.ext_factor != 0.0f && p.freq_scale < 1.0f) {
+    if (p.ext_factor != 0.0f) {
         ubTmp.SetValue(0, 1.0f / p.freq_scale);
         AscendC::PipeBarrier<PIPE_ALL>();
         AscendC::Ln(ubTmp, ubTmp, 64u);

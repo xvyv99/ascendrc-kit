@@ -77,6 +77,24 @@ __aicore__ inline void max_rows_pow2_f32(const AscendC::LocalTensor<float>& row_
         return;
     }
     const uint32_t chunks = cols / 64u;
+    if (chunks < 8u) {
+        // cols in {128, 256} -> chunks in {2, 4}.
+        // WholeReduceMax srcRepStride unit is 32B (8 floats), so reduce each 64-elem
+        // column slice into its own 64-float-aligned lane across all rn rows, then Max.
+        const uint32_t rn_pad = asckit::hw::align_up_u32(rn, 64u);
+        const int32_t  srs    = static_cast<int32_t>(cols / 8u);
+        for (uint32_t c = 0; c < chunks; ++c) {
+            AscendC::WholeReduceMax(tmpA[c * rn_pad], src[c * 64u], 64, static_cast<int32_t>(rn), 1, 1, srs,
+                                    AscendC::ReduceOrder::ORDER_ONLY_VALUE);
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Max(row_max, tmpA[0], tmpA[rn_pad], rn);
+        for (uint32_t c = 2u; c < chunks; ++c) {
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Max(row_max, row_max, tmpA[c * rn_pad], rn);
+        }
+        return;
+    }
     const uint32_t r64 = rn * chunks;
     for (uint32_t c0 = 0; c0 < r64; c0 += 240u) {
         const uint32_t cnt = (r64 - c0 < 240u) ? (r64 - c0) : 240u;
@@ -84,9 +102,9 @@ __aicore__ inline void max_rows_pow2_f32(const AscendC::LocalTensor<float>& row_
                                 AscendC::ReduceOrder::ORDER_ONLY_VALUE);
     }
     AscendC::PipeBarrier<PIPE_V>();
-    // chunks in {2, 4, 8, 16, 32, 64} -> fits in a single WholeReduceMax(chunks) per row!
+    // chunks in {8, 16, 32, 64} -> exact multiple of 8 floats!
     AscendC::WholeReduceMax(row_max, tmpA, static_cast<int32_t>(chunks), static_cast<int32_t>(rn), 1, 1,
-                            static_cast<int32_t>((chunks + 7u) / 8u),
+                            static_cast<int32_t>(chunks / 8u),
                             AscendC::ReduceOrder::ORDER_ONLY_VALUE);
 }
 

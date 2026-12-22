@@ -59,6 +59,8 @@ __aicore__ inline void compute_sigmoid_f32(const AscendC::LocalTensor<float>& ds
                                            uint32_t n) {
     AscendC::Muls(tmp, x, -1.0f, n);
     AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Mins(tmp, tmp, 80.0f, n);  // guard exp(-x) against FP32 overflow for x < -88
+    AscendC::PipeBarrier<PIPE_V>();
     AscendC::Exp(tmp, tmp, n);
     AscendC::PipeBarrier<PIPE_V>();
     AscendC::Adds(tmp, tmp, 1.0f, n);
@@ -73,6 +75,8 @@ __aicore__ inline void compute_tanh_f32(const AscendC::LocalTensor<float>& dst,
                                         uint32_t n) {
     // tanh(x) = 2 * sigmoid(2x) - 1
     AscendC::Muls(tmp, x, -2.0f, n);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Mins(tmp, tmp, 80.0f, n);  // guard exp(-2x) against FP32 overflow for x < -44
     AscendC::PipeBarrier<PIPE_V>();
     AscendC::Exp(tmp, tmp, n);
     AscendC::PipeBarrier<PIPE_V>();

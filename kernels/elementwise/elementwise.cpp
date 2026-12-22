@@ -112,7 +112,16 @@ __aicore__ inline void ewise_impl(const asckit_ewise_params_t& p) {
                 if (p.op == kOpAdd)      AscendC::Adds(lD, lA, static_cast<T>(sf), cpad);
                 else if (p.op == kOpSub) AscendC::Adds(lD, lA, static_cast<T>(-sf), cpad);
                 else if (p.op == kOpMul) AscendC::Muls(lD, lA, static_cast<T>(sf), cpad);
-                else                     AscendC::Muls(lD, lA, static_cast<T>(1.0f / sf), cpad);
+                else {
+                    if constexpr (sizeof(T) == 2u) {
+                        // Avoid double-rounding half(1.0f / sf) on FP16 scalar division.
+                        AscendC::Duplicate(lD, b_scalar, cpad);
+                        AscendC::PipeBarrier<PIPE_V>();
+                        AscendC::Div(lD, lA, lD, cpad);
+                    } else {
+                        AscendC::Muls(lD, lA, static_cast<T>(1.0f / sf), cpad);
+                    }
+                }
             }
             qD.EnQue(lD);
             qA.FreeTensor(lA);

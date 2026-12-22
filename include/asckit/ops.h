@@ -45,6 +45,19 @@ ASCKIT_API asckit_status_t asckit_pack_f16_nz(int64_t           rows,
                                               const aclFloat16* src_nd,
                                               aclFloat16*       dst_nz);
 
+/* Pack/unpack FP16 [N, K] row-major weights (N % 128 == 0, K % 1024 == 0) into
+ * contiguous slab-blocked NZ layout: [N/128, K/1024, 64, 128, 16] (exact same byte size!).
+ * Enables pure 1D linear DataCopy GM->L1 (no Nd2Nz stride penalty!).
+ */
+ASCKIT_API asckit_status_t asckit_pack_f16_nz128_slab1024(int64_t           N,
+                                                          int64_t           K,
+                                                          const aclFloat16* src_nd,
+                                                          aclFloat16*       dst_nz);
+ASCKIT_API asckit_status_t asckit_unpack_f16_nz128_slab1024(int64_t           N,
+                                                            int64_t           K,
+                                                            const aclFloat16* src_nz,
+                                                            aclFloat16*       dst_nd);
+
 /* Unpack ggml block_q8_0 (34B interleaved: fp16 d + int8 qs[32]) for [N, K]
  * weights (K % 32 == 0) into planar SOA arrays:
  *   dst_qs:     int8_t[N * K]
@@ -55,6 +68,44 @@ ASCKIT_API asckit_status_t asckit_pack_q8_0_planar(int64_t     N,
                                                    const void* src_ggml_q8_0,
                                                    int8_t*     dst_qs,
                                                    aclFloat16* dst_scales);
+
+/* Vectorized device dequantization of planar Q8_0 (n_elems must be multiple of 32)
+ * into contiguous FP16 dst_f16[n_elems].
+ */
+ASCKIT_API asckit_status_t asckit_dequant_q8_0_planar_to_f16(asckit_ctx_t      ctx,
+                                                             int64_t           n_elems,
+                                                             const int8_t*     src_qs,
+                                                             const aclFloat16* src_scales,
+                                                             aclFloat16*       dst_f16);
+
+/* Pack/unpack ggml block_q8_0 [N, K] (N % 128 == 0, K % 1024 == 0) into NZ128-slab1024 SOA:
+ *   qs:     [N/128, K/1024, 32, 2, 128, 16] int8  (exact match to F16 NZ128-slab1024!)
+ *   scales: [N/128, K/1024, 32, 128]        fp16
+ * Enables 100% linear 1D GM->UB DMA and 1-shot 64KB UB->L1 DataCopy for Q8_0 Cube GEMV!
+ */
+ASCKIT_API asckit_status_t asckit_pack_q8_0_nz128_slab1024(int64_t     N,
+                                                           int64_t     K,
+                                                           const void* src_ggml_q8_0,
+                                                           int8_t*     dst_qs_nz,
+                                                           aclFloat16* dst_scales_nz);
+ASCKIT_API asckit_status_t asckit_unpack_q8_0_nz128_slab1024(int64_t           N,
+                                                             int64_t           K,
+                                                             const int8_t*     src_qs_nz,
+                                                             const aclFloat16* src_scales_nz,
+                                                             void*             dst_ggml_q8_0);
+ASCKIT_API asckit_status_t asckit_dequant_q8_0_nz128_to_f16(asckit_ctx_t      ctx,
+                                                            int64_t           n_elems,
+                                                            const int8_t*     src_qs_nz,
+                                                            const aclFloat16* src_scales_nz,
+                                                            aclFloat16*       dst_f16_nz);
+ASCKIT_API asckit_status_t asckit_gemv_q8_0_nz128(asckit_ctx_t      ctx,
+                                                  int64_t           M,
+                                                  int64_t           N,
+                                                  int64_t           K,
+                                                  const float*      A_f32,
+                                                  const int8_t*     B_qs_nz,
+                                                  const aclFloat16* B_scales_nz,
+                                                  float*            C_f32);
 
 /* -- Matrix multiplication (C = alpha * op(A) * op(B) + beta * C) ---------- */
 
@@ -157,6 +208,40 @@ ASCKIT_API asckit_status_t asckit_gemv_f16_f32(asckit_ctx_t      ctx,
                                                const float*      A_f32,
                                                const aclFloat16* B_nk_f16,
                                                float*            C_f32);
+
+/* Batched GQA decode attention GEMV: computes all `n_heads` in ONE kernel launch
+ * while reusing each KV head's B tile (and FP16->FP32 cast) across `r2 = n_heads / n_kv_heads` Q heads.
+ * Supports K in {64, 128, 256, 512}, r2 <= 8.
+ */
+ASCKIT_API asckit_status_t asckit_gemv_f16_f32_bhead(asckit_ctx_t      ctx,
+                                                     int64_t           n_heads,
+                                                     int64_t           n_kv_heads,
+                                                     int64_t           N,
+                                                     int64_t           K,
+                                                     const float*      A_f32,
+                                                     int64_t           stride_a_elems,
+                                                     const aclFloat16* B_f16,
+                                                     int64_t           stride_b_elems,
+                                                     float*            C_f32,
+                                                     int64_t           stride_c_elems);
+
+/* Peak-bandwidth decode GEMV & prefill GEMM over pre-packed NZ128-slab1024 FP16 weights.
+ * Requires N % 128 == 0, K % 1024 == 0, K <= 4096.
+ */
+ASCKIT_API asckit_status_t asckit_gemv_f16_f32_nz128(asckit_ctx_t      ctx,
+                                                     int64_t           M,
+                                                     int64_t           N,
+                                                     int64_t           K,
+                                                     const float*      A_f32,
+                                                     const aclFloat16* B_nz128,
+                                                     float*            C_f32);
+ASCKIT_API asckit_status_t asckit_gemm_f16_nz128(asckit_ctx_t      ctx,
+                                                 int64_t           M,
+                                                 int64_t           N,
+                                                 int64_t           K,
+                                                 const aclFloat16* A_f16,
+                                                 const aclFloat16* B_nz128,
+                                                 float*            C_f32);
 
 /* -- Phase 3: Elementwise & Activations ------------------------------------ */
 
@@ -346,6 +431,16 @@ ASCKIT_API asckit_status_t asckit_get_rows_q8_0_planar(asckit_ctx_t      ctx,
                                                        int64_t           n_idx,
                                                        float*            dst_f32);
 
+/* Gather rows from NZ128-slab1024 FP16 matrix -> FP32 dst[n_idx, cols]. */
+ASCKIT_API asckit_status_t asckit_get_rows_f16_nz128(asckit_ctx_t      ctx,
+                                                     const aclFloat16* src_nz,
+                                                     int64_t           src_rows,
+                                                     int64_t           cols,
+                                                     const void*       idx,
+                                                     aclDataType       idx_dtype,
+                                                     int64_t           n_idx,
+                                                     float*            dst_f32);
+
 /* Scatter rows (KV cache update): dst[idx[i], :] = src[i, :].
  * Supports ACL_FLOAT and ACL_FLOAT16, idx_dtype in {ACL_INT32, ACL_INT64}.
  */
@@ -358,6 +453,18 @@ ASCKIT_API asckit_status_t asckit_set_rows(asckit_ctx_t ctx,
                                            void*        dst,
                                            int64_t      dst_rows,
                                            int64_t      cols);
+
+/* Fast transposed 2D scatter for FP16 KV-cache updates (no index buffer scan):
+ *   dst[pos0 + d * row_stride + t] = src[t * S + d]
+ * Requires t in [0, T_len), d in [0, S).
+ */
+ASCKIT_API asckit_status_t asckit_set_rows_f16_transpose_2d(asckit_ctx_t      ctx,
+                                                            const aclFloat16* src,
+                                                            aclFloat16*       dst,
+                                                            int64_t           T_len,
+                                                            int64_t           S,
+                                                            int64_t           pos0,
+                                                            int64_t           row_stride);
 
 /* Contiguous copy from arbitrary 4D strided tensor view -> packed ND dst.
  * Supports ACL_FLOAT and ACL_FLOAT16 (element counts must match).

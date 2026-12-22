@@ -73,6 +73,7 @@ asckit_add_kernel(
     SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gemm/gemv_f16.cpp"
     ENTRIES
         asckit_k_gemv_f16_f32
+        asckit_k_gemv_f16_f32_bhead
 )
 
 asckit_add_kernel(
@@ -92,6 +93,16 @@ asckit_add_kernel(
     SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gemm/gemv_q8.cpp"
     ENTRIES
         asckit_k_gemv_q8_0_planar
+        asckit_k_gemv_q8_0_nz128
+)
+
+asckit_add_kernel(
+    NAME dequant_q8
+    NO_AUTO_SYNC
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/common/dequant_q8.cpp"
+    ENTRIES
+        asckit_k_dequant_q8_0_planar_to_f16
+        asckit_k_dequant_q8_0_nz128_to_f16
 )
 
 asckit_add_kernel(
@@ -150,9 +161,11 @@ asckit_add_kernel(
     ENTRIES
         asckit_k_get_rows_f32
         asckit_k_get_rows_f16
+        asckit_k_get_rows_f16_nz128
         asckit_k_get_rows_q8_0_planar
         asckit_k_set_rows_f32
         asckit_k_set_rows_f16
+        asckit_k_set_rows_f16_transpose_2d
         asckit_k_cont_4d_f32
         asckit_k_cont_4d_f16
 )
