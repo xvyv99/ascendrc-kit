@@ -165,6 +165,41 @@ extern "C" __global__ __aicore__ void asckit_k_dequant_q8_0_nz128_to_f16(
     }
 }
 
+// 4x-unrolled full-width 256B split: [128, 32] -> [2, 128, 16] half/uint16 via dav-m300 vsldb(blkStride=2).
+__aicore__ inline void split_128x32_to_2x128x16_u16(
+    const AscendC::LocalTensor<uint16_t>& ubDstLo,
+    const AscendC::LocalTensor<uint16_t>& ubDstHi,
+    const AscendC::LocalTensor<uint16_t>& ubSrc) {
+    __ubuf__ uint16_t* pLo = (__ubuf__ uint16_t*)ubDstLo.GetPhyAddr();
+    __ubuf__ uint16_t* pHi = (__ubuf__ uint16_t*)ubDstHi.GetPhyAddr();
+    __ubuf__ uint16_t* pS  = (__ubuf__ uint16_t*)ubSrc.GetPhyAddr();
+    __VEC_SCOPE__ {
+        vector_u16 l0, l1, l2, l3, h0, h1, h2, h3;
+        vector_bool preg = pset_b16(PAT_ALL);
+        uint32_t sc = (2u << 16);
+        for (uint16_t j = 0; j < 4u; ++j) {
+            const uint32_t os = static_cast<uint32_t>(j) * 1024u;
+            const uint32_t od = static_cast<uint32_t>(j) * 512u;
+            vsldb(l0, pS + os,         sc, preg);
+            vsldb(l1, pS + os + 256u,  sc, preg);
+            vsldb(l2, pS + os + 512u,  sc, preg);
+            vsldb(l3, pS + os + 768u,  sc, preg);
+            vsldb(h0, pS + os + 16u,   sc, preg);
+            vsldb(h1, pS + os + 272u,  sc, preg);
+            vsldb(h2, pS + os + 528u,  sc, preg);
+            vsldb(h3, pS + os + 784u,  sc, preg);
+            vsts(l0, pLo, od,         NORM_B16, preg);
+            vsts(l1, pLo, od + 128u,  NORM_B16, preg);
+            vsts(l2, pLo, od + 256u,  NORM_B16, preg);
+            vsts(l3, pLo, od + 384u,  NORM_B16, preg);
+            vsts(h0, pHi, od,         NORM_B16, preg);
+            vsts(h1, pHi, od + 128u,  NORM_B16, preg);
+            vsts(h2, pHi, od + 256u,  NORM_B16, preg);
+            vsts(h3, pHi, od + 384u,  NORM_B16, preg);
+        }
+    }
+}
+
 // Convert native INT8 Cube C0=32 Q8_0 NZ128-slab1024 -> F16 NZ128-slab1024.
 //   qs:     [N/128, K/1024, 32, 128, 32] int8
 //   scales: [N/128, K/1024, 32, 128]     fp16
@@ -191,17 +226,17 @@ extern "C" __global__ __aicore__ void asckit_k_dequant_q8_0_i8nz_to_f16(
     AscendC::TBuf<AscendC::TPosition::VECCALC> bSc32, bTmp;
 
     // UB: 2*16KB(qs) + 2*1KB(sc) + 2*32KB(dst) + 32KB(sc32) + 32KB(tmp) = 162 KB <= 248 KB.
-    // Repack [4, 128, 32] -> [4, 2, 128, 16] INSIDE UB so GM write is 100% linear 32KB burst!
+    // Repack [4, 128, 32] -> [4, 2, 128, 16] via vsldb(blkStride=2) so GM write is 100% linear 32KB burst!
     pipe.InitBuffer(qQs,   2, kTileElems * sizeof(int8_t));
     pipe.InitBuffer(qSc,   2, kTileSc * sizeof(half));
     pipe.InitBuffer(qDst,  2, kTileElems * sizeof(half));
     pipe.InitBuffer(bSc32, kTileElems * sizeof(half));
     pipe.InitBuffer(bTmp,  kTileElems * sizeof(half));
 
-    auto ubSc32 = bSc32.Get<half>();
-    auto ubTmp  = bTmp.Get<half>();
+    auto ubSc32    = bSc32.Get<half>();
+    auto ubTmp     = bTmp.Get<half>();
+    auto ubTmp_u16 = bTmp.Get<uint16_t>();
     const AscendC::BrcbRepeatParams brcb_p(2, 16);
-    const AscendC::UnaryRepeatParams split_rp(1, 1, 1, 2);
 
     for (uint64_t bg = 0; bg < n_b_groups; bg += kTileB) {
         const uint64_t e0 = bg * 4096u;
@@ -216,7 +251,8 @@ extern "C" __global__ __aicore__ void asckit_k_dequant_q8_0_i8nz_to_f16(
 
         lQs = qQs.DeQue<int8_t>();
         lSc = qSc.DeQue<half>();
-        auto lDst = qDst.AllocTensor<half>();
+        auto lDst     = qDst.AllocTensor<half>();
+        auto lDst_u16 = lDst.template ReinterpretCast<uint16_t>();
 
         AscendC::Cast(ubTmp, lQs, AscendC::RoundMode::CAST_NONE, kTileElems);
         AscendC::Brcb(ubSc32[0],  lSc, static_cast<uint8_t>(kTileSc / 8u), brcb_p);
@@ -227,10 +263,8 @@ extern "C" __global__ __aicore__ void asckit_k_dequant_q8_0_i8nz_to_f16(
 
         AscendC::Mul(ubTmp, ubTmp, ubSc32, kTileElems);
         AscendC::PipeBarrier<PIPE_V>();
-        // Pure PIPE_V split [4, 128, 32] -> [4, 2, 128, 16] (ZERO PIPE_ALL, full MTE2||V||MTE3 overlap!).
         for (uint32_t b = 0; b < kTileB; ++b) {
-            AscendC::Adds(lDst[b * 4096u],         ubTmp[b * 4096u],       static_cast<half>(0), 16u, 128u, split_rp);
-            AscendC::Adds(lDst[b * 4096u + 2048u], ubTmp[b * 4096u + 16u], static_cast<half>(0), 16u, 128u, split_rp);
+            split_128x32_to_2x128x16_u16(lDst_u16[b * 4096u], lDst_u16[b * 4096u + 2048u], ubTmp_u16[b * 4096u]);
         }
         qDst.EnQue(lDst);
 
