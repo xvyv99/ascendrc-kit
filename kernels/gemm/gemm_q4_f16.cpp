@@ -3,48 +3,47 @@
 
 namespace {
 
-// 4x-unrolled single-pass fused Q4 nibble unpack via dav-m300 vector intrinsics.
+// 4x-unrolled single-pass fused Q4 nibble unpack directly to SIGNED int8 [-8..+7] per byte!
+// Eliminates Adds(-8.0f) + PipeBarrier completely:
+//   b3 = (q & 0x0808) * 31  -> 0x00 or 0xF8 per byte (8*31=248<=255, zero carry!)
+//   hi = 0xF8F8 - b3        -> 0xF8 if q<8, 0x00 if q>=8 (zero borrow!)
+//   out = (q & 0x0707) | hi -> exact two's complement int8(q - 8) in [-8..+7]!
 template <uint16_t NUM_GROUPS_OF_4>
-__aicore__ inline void unpack_q4_u16_fused4(
+__aicore__ inline void unpack_q4_u16_signed4(
     const AscendC::LocalTensor<uint16_t>& ubLo,
     const AscendC::LocalTensor<uint16_t>& ubHi,
     const AscendC::LocalTensor<uint16_t>& ubSrc,
-    const AscendC::LocalTensor<uint16_t>& ubMask128) {
+    const AscendC::LocalTensor<uint16_t>& ubConst) {
     __ubuf__ uint16_t* pLo = (__ubuf__ uint16_t*)ubLo.GetPhyAddr();
     __ubuf__ uint16_t* pHi = (__ubuf__ uint16_t*)ubHi.GetPhyAddr();
     __ubuf__ uint16_t* pS  = (__ubuf__ uint16_t*)ubSrc.GetPhyAddr();
-    __ubuf__ uint16_t* pM  = (__ubuf__ uint16_t*)ubMask128.GetPhyAddr();
+    __ubuf__ uint16_t* pC  = (__ubuf__ uint16_t*)ubConst.GetPhyAddr();
     __VEC_SCOPE__ {
-        vector_u16 vM, s0, s1, s2, s3, l0, l1, l2, l3, h0, h1, h2, h3;
+        vector_u16 v07, v08, vF8, v31, s, l, h, b3, t;
         uint32_t sreg = 128u;
         vector_bool preg = plt_b16(sreg, POST_UPDATE);
-        vlds(vM, pM, 0, NORM);
-        for (uint16_t j = 0; j < NUM_GROUPS_OF_4; ++j) {
-            const uint32_t r = static_cast<uint32_t>(j) * 512u;
-            vlds(s0, pS, r,         NORM);
-            vlds(s1, pS, r + 128u,  NORM);
-            vlds(s2, pS, r + 256u,  NORM);
-            vlds(s3, pS, r + 384u,  NORM);
-            vand(l0, s0, vM, preg, MODE_ZEROING);
-            vand(l1, s1, vM, preg, MODE_ZEROING);
-            vand(l2, s2, vM, preg, MODE_ZEROING);
-            vand(l3, s3, vM, preg, MODE_ZEROING);
-            vshrs(h0, s0, (int16_t)4, preg, MODE_ZEROING);
-            vshrs(h1, s1, (int16_t)4, preg, MODE_ZEROING);
-            vshrs(h2, s2, (int16_t)4, preg, MODE_ZEROING);
-            vshrs(h3, s3, (int16_t)4, preg, MODE_ZEROING);
-            vand(h0, h0, vM, preg, MODE_ZEROING);
-            vand(h1, h1, vM, preg, MODE_ZEROING);
-            vand(h2, h2, vM, preg, MODE_ZEROING);
-            vand(h3, h3, vM, preg, MODE_ZEROING);
-            vsts(l0, pLo, r,        NORM_B16, preg);
-            vsts(l1, pLo, r + 128u, NORM_B16, preg);
-            vsts(l2, pLo, r + 256u, NORM_B16, preg);
-            vsts(l3, pLo, r + 384u, NORM_B16, preg);
-            vsts(h0, pHi, r,        NORM_B16, preg);
-            vsts(h1, pHi, r + 128u, NORM_B16, preg);
-            vsts(h2, pHi, r + 256u, NORM_B16, preg);
-            vsts(h3, pHi, r + 384u, NORM_B16, preg);
+        vlds(v07, pC,        0, NORM);
+        vlds(v08, pC + 128u, 0, NORM);
+        vlds(vF8, pC + 256u, 0, NORM);
+        vlds(v31, pC + 384u, 0, NORM);
+        for (uint16_t j = 0; j < static_cast<uint16_t>(NUM_GROUPS_OF_4 * 4u); ++j) {
+            const uint32_t r = static_cast<uint32_t>(j) * 128u;
+            vlds(s, pS, r, NORM);
+            // lo nibble (even block)
+            vand(l,  s,  v07, preg, MODE_ZEROING);
+            vand(b3, s,  v08, preg, MODE_ZEROING);
+            vmul(t,  b3, v31, preg, MODE_ZEROING);
+            vsub(t,  vF8, t,  preg, MODE_ZEROING);
+            vor(l,   l,  t,   preg, MODE_ZEROING);
+            vsts(l,  pLo, r, NORM_B16, preg);
+            // hi nibble (odd block)
+            vshrs(h, s,  (int16_t)4, preg, MODE_ZEROING);
+            vand(b3, h,  v08, preg, MODE_ZEROING);
+            vand(h,  h,  v07, preg, MODE_ZEROING);
+            vmul(t,  b3, v31, preg, MODE_ZEROING);
+            vsub(t,  vF8, t,  preg, MODE_ZEROING);
+            vor(h,   h,  t,   preg, MODE_ZEROING);
+            vsts(h,  pHi, r, NORM_B16, preg);
         }
     }
 }
@@ -110,7 +109,7 @@ __aicore__ inline void dequant_q4_slab_to_b1(
     constexpr uint32_t kOutElems  = 2u * kParityEl;              // 16384 halfs = 32 KB
     constexpr uint32_t kScPerHalf = kPairs * 128u;               // 256 halfs
 
-    const AscendC::BrcbRepeatParams brcb_p(2, 16);
+    const AscendC::BrcbRepeatParams brcb16_p(1, 8);
     const uint64_t slab_qs_base = slab_idx * (8u * kTileU16);
     const uint64_t slab_sc_base = slab_idx * (2u * 2048u);
 
@@ -150,36 +149,42 @@ __aicore__ inline void dequant_q4_slab_to_b1(
         auto lOut_u16 = lOut.template ReinterpretCast<uint16_t>();
 
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ev);
-        unpack_q4_u16_fused4<8u>(ubLo_u16, ubHi_u16, lQs, ubMask);
+        unpack_q4_u16_signed4<8u>(ubLo_u16, ubHi_u16, lQs, ubMask);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev);
         AscendC::PipeBarrier<PIPE_V>();
 
+        // Even parity: ZERO Adds(-8), 1x Brcb(1,8) (half the PAT_VL8 stores!), split then scale!
         AscendC::Cast(ubTmp, ubLo_i8, AscendC::RoundMode::CAST_NONE, kParityEl);
-        AscendC::Brcb(ubSc32[0],  lSc[0], static_cast<uint8_t>(kScPerHalf / 8u), brcb_p);
-        AscendC::Brcb(ubSc32[16], lSc[0], static_cast<uint8_t>(kScPerHalf / 8u), brcb_p);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Adds(ubTmp, ubTmp, static_cast<half>(-8.0f), kParityEl);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Mul(ubTmp, ubTmp, ubSc32, kParityEl);
+        AscendC::Brcb(ubSc32, lSc[0], static_cast<uint8_t>(kScPerHalf / 8u), brcb16_p);
         AscendC::PipeBarrier<PIPE_V>();
         for (uint32_t bp = 0u; bp < kPairs; ++bp) {
             const uint32_t dst_o = (2u * bp) * 4096u;
             split_128x32_to_2x128x16_u16(lOut_u16[dst_o], lOut_u16[dst_o + 2048u], ubTmp_u16[bp * 4096u]);
         }
         AscendC::PipeBarrier<PIPE_V>();
+        for (uint32_t bp = 0u; bp < kPairs; ++bp) {
+            const uint32_t dst_o = (2u * bp) * 4096u;
+            const uint32_t sc_o  = bp * 2048u;
+            AscendC::Mul(lOut[dst_o],         lOut[dst_o],         ubSc32[sc_o], 2048u);
+            AscendC::Mul(lOut[dst_o + 2048u], lOut[dst_o + 2048u], ubSc32[sc_o], 2048u);
+        }
+        AscendC::PipeBarrier<PIPE_V>();
 
+        // Odd parity: same zero-Adds(-8), 1x Brcb(1,8) path!
         AscendC::Cast(ubTmp, ubHi_i8, AscendC::RoundMode::CAST_NONE, kParityEl);
-        AscendC::Brcb(ubSc32[0],  lSc[kScPerHalf], static_cast<uint8_t>(kScPerHalf / 8u), brcb_p);
-        AscendC::Brcb(ubSc32[16], lSc[kScPerHalf], static_cast<uint8_t>(kScPerHalf / 8u), brcb_p);
+        AscendC::Brcb(ubSc32, lSc[kScPerHalf], static_cast<uint8_t>(kScPerHalf / 8u), brcb16_p);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ev);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Adds(ubTmp, ubTmp, static_cast<half>(-8.0f), kParityEl);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Mul(ubTmp, ubTmp, ubSc32, kParityEl);
         AscendC::PipeBarrier<PIPE_V>();
         for (uint32_t bp = 0u; bp < kPairs; ++bp) {
             const uint32_t dst_o = (2u * bp + 1u) * 4096u;
             split_128x32_to_2x128x16_u16(lOut_u16[dst_o], lOut_u16[dst_o + 2048u], ubTmp_u16[bp * 4096u]);
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+        for (uint32_t bp = 0u; bp < kPairs; ++bp) {
+            const uint32_t dst_o = (2u * bp + 1u) * 4096u;
+            const uint32_t sc_o  = bp * 2048u;
+            AscendC::Mul(lOut[dst_o],         lOut[dst_o],         ubSc32[sc_o], 2048u);
+            AscendC::Mul(lOut[dst_o + 2048u], lOut[dst_o + 2048u], ubSc32[sc_o], 2048u);
         }
 
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ev);
@@ -325,7 +330,7 @@ extern "C" __global__ __aicore__ void asckit_k_gemm_q4_0_i4nz_f16(asckit_q8_gemm
     pipe.InitBuffer(bSc32, kParityEl * sizeof(half));
     pipe.InitBuffer(bTmp,  kParityEl * sizeof(half));
     pipe.InitBuffer(bOut,  2 * kOutElems * sizeof(half));
-    pipe.InitBuffer(bMask, 128u * sizeof(uint16_t));
+    pipe.InitBuffer(bMask, 512u * sizeof(uint16_t));
 
     auto a1       = bufA1.Get<half>();
     auto b1_0     = bufB1.Get<half>()[0];
@@ -347,7 +352,10 @@ extern "C" __global__ __aicore__ void asckit_k_gemm_q4_0_i4nz_f16(asckit_q8_gemm
     auto ubOut_1  = bOut.Get<half>()[kOutElems];
     auto ubMask   = bMask.Get<uint16_t>();
 
-    AscendC::Duplicate(ubMask, static_cast<uint16_t>(0x0F0Fu), 128u);
+    AscendC::Duplicate(ubMask[0],    static_cast<uint16_t>(0x0707u), 128u);
+    AscendC::Duplicate(ubMask[128u], static_cast<uint16_t>(0x0808u), 128u);
+    AscendC::Duplicate(ubMask[256u], static_cast<uint16_t>(0xF8F8u), 128u);
+    AscendC::Duplicate(ubMask[384u], static_cast<uint16_t>(31u),     128u);
     AscendC::PipeBarrier<PIPE_V>();
 
     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
