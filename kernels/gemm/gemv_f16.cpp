@@ -371,11 +371,11 @@ __aicore__ inline void gemv_f16_small_k(
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1);
 }
 
-// Peak-bandwidth Cube decode GEMV for M in [1..16], N % BN == 0, K % kSlab == 0, K <= 4096.
+// Peak-bandwidth Cube decode GEMV for M in [1..16], N % BN == 0, K % kSlab == 0, K <= 8192 (kSlab<=1024) / 4096.
 // Template-specialized for contiguous nSlabs==1 loads (zero Nd2Nz stride gap!):
 //   - K==1024: BN=128, BK=128, kSlab=1024 (256KB x 2 in L1)
 //   - K==2048: BN=64,  BK=128, kSlab=2048 (256KB x 2 in L1)
-//   - K==3072: BN=64,  BK=128, kSlab=3072 (384KB x 2 + 96KB A1 = 864KB in L1)
+//   - K==3072: BN=64,  BK=128, kSlab=3072 (384KB x 2 + 128KB A1 = 896KB in L1)
 // Uses exact pipe-pair events (MTE1_M / M_MTE1) inside the lk loop so MTE2 prefetch
 // runs 100% asynchronously in parallel with MTE1 + Mmad!
 template <uint32_t BN, uint32_t BK, uint32_t kSlab, bool B_IS_NZ = false>
@@ -401,7 +401,8 @@ __aicore__ inline void gemv_f16_cube_t(
     AscendC::TBuf<AscendC::TPosition::CO1> bufC;
     AscendC::TBuf<AscendC::TPosition::VECCALC> bAF32, bAF16, bANz, bC;
 
-    pipe.InitBuffer(bufA1, BM * 4096u * sizeof(half));
+    constexpr uint32_t kMaxA1K = (kSlab <= 1024u) ? 8192u : 4096u;
+    pipe.InitBuffer(bufA1, BM * kMaxA1K * sizeof(half));
     pipe.InitBuffer(bufB1, 2 * BN * kSlab * sizeof(half));
     pipe.InitBuffer(qA2,   2, BM * BK * sizeof(half));
     pipe.InitBuffer(qB2,   2, BK * BN * sizeof(half));
@@ -573,12 +574,12 @@ extern "C" __global__ __aicore__ void asckit_k_gemv_f16_f32(asckit_gemm_params_t
     gB.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(static_cast<uintptr_t>(p.B)),  static_cast<uint64_t>(N) * K);
     gC.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.C)), static_cast<uint64_t>(M) * N);
 
-    if ((p.flags & (1u << 2)) != 0u && M <= 16u && (N % 128u == 0) && (K % 1024u == 0) && K <= 4096u) {
+    if ((p.flags & (1u << 2)) != 0u && M <= 16u && (N % 128u == 0) && (K % 1024u == 0) && K <= 8192u) {
         gemv_f16_cube_t<128, 128, 1024, true>(gA, gB, gC, M, N, K);
         return;
     }
 
-    if (M <= 16u && (N % 128u == 0) && (K % 1024u == 0) && K <= 4096u) {
+    if (M <= 16u && (N % 128u == 0) && (K % 1024u == 0) && K <= 8192u) {
         gemv_f16_cube(gA, gB, gC, M, N, K);
         return;
     }

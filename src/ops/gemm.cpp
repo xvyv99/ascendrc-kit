@@ -318,7 +318,7 @@ ASCKIT_API asckit_status_t asckit_gemv_f16_f32_nz128(asckit_ctx_t      ctx,
                                                      float*            C_f32) {
     if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
     ctx->clear_error();
-    if (!dims_fit_u32(M, N, K) || M > 16 || (N % 128) != 0 || (K % 1024) != 0 || K > 4096 ||
+    if (!dims_fit_u32(M, N, K) || M > 16 || (N % 128) != 0 || (K % 1024) != 0 || K > 8192 ||
         A_f32 == nullptr || B_nz128 == nullptr || C_f32 == nullptr) {
         return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_gemv_f16_f32_nz128: invalid argument");
     }
@@ -398,7 +398,7 @@ ASCKIT_API asckit_status_t asckit_gemm_f16_nz128(asckit_ctx_t      ctx,
                                                  float*            C_f32) {
     if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
     ctx->clear_error();
-    if (!dims_fit_u32(M, N, K) || (M % 128) != 0 || (N % 128) != 0 || (K % 1024) != 0 || K > 4096 ||
+    if (!dims_fit_u32(M, N, K) || (M % 128) != 0 || (N % 128) != 0 || (K % 1024) != 0 || K > 8192 ||
         A_f16 == nullptr || B_nz128 == nullptr || C_f32 == nullptr) {
         return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_gemm_f16_nz128: invalid argument");
     }
