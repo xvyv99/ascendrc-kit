@@ -278,6 +278,17 @@ ASCKIT_API asckit_status_t asckit_core_get_rows(asckit_ctx_t ctx,
                                                 int64_t      n_idx,
                                                 void*        dst);
 
+ASCKIT_API asckit_status_t asckit_core_get_rows_strided(asckit_ctx_t ctx,
+                                                        aclDataType  dtype,
+                                                        const void*  src,
+                                                        int64_t      src_rows,
+                                                        int64_t      cols,
+                                                        int64_t      src_row_stride_elems,
+                                                        const void*  idx,
+                                                        aclDataType  idx_dtype,
+                                                        int64_t      n_idx,
+                                                        void*        dst);
+
 ASCKIT_API asckit_status_t asckit_core_get_rows_f16_nz128(asckit_ctx_t      ctx,
                                                           const aclFloat16* src_nz,
                                                           int64_t           src_rows,
@@ -296,6 +307,17 @@ ASCKIT_API asckit_status_t asckit_core_set_rows(asckit_ctx_t ctx,
                                                 void*        dst,
                                                 int64_t      dst_rows,
                                                 int64_t      cols);
+
+ASCKIT_API asckit_status_t asckit_core_set_rows_strided(asckit_ctx_t ctx,
+                                                        aclDataType  dtype,
+                                                        const void*  src,
+                                                        const void*  idx,
+                                                        aclDataType  idx_dtype,
+                                                        int64_t      n_idx,
+                                                        void*        dst,
+                                                        int64_t      dst_rows,
+                                                        int64_t      cols,
+                                                        int64_t      dst_row_stride_elems);
 
 ASCKIT_API asckit_status_t asckit_core_concat_4d(asckit_ctx_t  ctx,
                                                  aclDataType   dtype,

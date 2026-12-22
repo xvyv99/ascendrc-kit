@@ -46,6 +46,43 @@ ASCKIT_API asckit_status_t asckit_core_get_rows(asckit_ctx_t ctx,
     return launch_bundle(ctx, "indexing", entry, &p, sizeof(p));
 }
 
+ASCKIT_API asckit_status_t asckit_core_get_rows_strided(asckit_ctx_t ctx,
+                                                        aclDataType  dtype,
+                                                        const void*  src,
+                                                        int64_t      src_rows,
+                                                        int64_t      cols,
+                                                        int64_t      src_row_stride_elems,
+                                                        const void*  idx,
+                                                        aclDataType  idx_dtype,
+                                                        int64_t      n_idx,
+                                                        void*        dst) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (src == nullptr || idx == nullptr || dst == nullptr ||
+        !fits_u32(src_rows) || !fits_u32(cols) || !fits_u32(n_idx) ||
+        !fits_u32(src_row_stride_elems) || src_row_stride_elems < cols) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_core_get_rows_strided: invalid argument");
+    }
+    if (n_idx == 0 || cols == 0) return ASCKIT_OK;
+    if (dtype != ACL_FLOAT && dtype != ACL_FLOAT16) {
+        return ctx->fail(ASCKIT_ERR_UNSUPPORTED, "asckit_core_get_rows_strided: unsupported dtype");
+    }
+    if (idx_dtype != ACL_INT32 && idx_dtype != ACL_INT64) {
+        return ctx->fail(ASCKIT_ERR_UNSUPPORTED, "asckit_core_get_rows_strided: idx_dtype must be INT32 or INT64");
+    }
+    asckit_rows_params_t p{};
+    p.src        = dev_addr(src);
+    p.idx        = dev_addr(idx);
+    p.dst        = dev_addr(dst);
+    p.src_rows   = static_cast<uint32_t>(src_rows);
+    p.cols       = static_cast<uint32_t>(cols);
+    p.n_idx      = static_cast<uint32_t>(n_idx);
+    p.idx_is_i64 = (idx_dtype == ACL_INT64) ? 1u : 0u;
+    p.reserved   = static_cast<uint32_t>(src_row_stride_elems);
+    const char* entry = (dtype == ACL_FLOAT) ? "asckit_k_get_rows_f32" : "asckit_k_get_rows_f16";
+    return launch_bundle(ctx, "indexing", entry, &p, sizeof(p));
+}
+
 ASCKIT_API asckit_status_t asckit_core_get_rows_f16_nz128(asckit_ctx_t      ctx,
                                                           const aclFloat16* src_nz,
                                                           int64_t           src_rows,
@@ -109,6 +146,43 @@ ASCKIT_API asckit_status_t asckit_core_set_rows(asckit_ctx_t ctx,
     p.cols       = static_cast<uint32_t>(cols);
     p.n_idx      = static_cast<uint32_t>(n_idx);
     p.idx_is_i64 = (idx_dtype == ACL_INT64) ? 1u : 0u;
+    const char* entry = (dtype == ACL_FLOAT) ? "asckit_k_set_rows_f32" : "asckit_k_set_rows_f16";
+    return launch_bundle(ctx, "indexing", entry, &p, sizeof(p));
+}
+
+ASCKIT_API asckit_status_t asckit_core_set_rows_strided(asckit_ctx_t ctx,
+                                                        aclDataType  dtype,
+                                                        const void*  src,
+                                                        const void*  idx,
+                                                        aclDataType  idx_dtype,
+                                                        int64_t      n_idx,
+                                                        void*        dst,
+                                                        int64_t      dst_rows,
+                                                        int64_t      cols,
+                                                        int64_t      dst_row_stride_elems) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (src == nullptr || idx == nullptr || dst == nullptr ||
+        !fits_u32(dst_rows) || !fits_u32(cols) || !fits_u32(n_idx) ||
+        !fits_u32(dst_row_stride_elems) || dst_row_stride_elems < cols) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_core_set_rows_strided: invalid argument");
+    }
+    if (n_idx == 0 || cols == 0) return ASCKIT_OK;
+    if (dtype != ACL_FLOAT && dtype != ACL_FLOAT16) {
+        return ctx->fail(ASCKIT_ERR_UNSUPPORTED, "asckit_core_set_rows_strided: unsupported dtype");
+    }
+    if (idx_dtype != ACL_INT32 && idx_dtype != ACL_INT64) {
+        return ctx->fail(ASCKIT_ERR_UNSUPPORTED, "asckit_core_set_rows_strided: idx_dtype must be INT32 or INT64");
+    }
+    asckit_rows_params_t p{};
+    p.src        = dev_addr(src);
+    p.idx        = dev_addr(idx);
+    p.dst        = dev_addr(dst);
+    p.dst_rows   = static_cast<uint32_t>(dst_rows);
+    p.cols       = static_cast<uint32_t>(cols);
+    p.n_idx      = static_cast<uint32_t>(n_idx);
+    p.idx_is_i64 = (idx_dtype == ACL_INT64) ? 1u : 0u;
+    p.reserved   = static_cast<uint32_t>(dst_row_stride_elems);
     const char* entry = (dtype == ACL_FLOAT) ? "asckit_k_set_rows_f32" : "asckit_k_set_rows_f16";
     return launch_bundle(ctx, "indexing", entry, &p, sizeof(p));
 }

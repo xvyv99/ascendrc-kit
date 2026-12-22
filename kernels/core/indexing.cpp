@@ -55,15 +55,16 @@ __aicore__ inline void get_rows_impl(const asckit_rows_params_t& p) {
     AscendC::TQueBind<AscendC::TPosition::VECIN, AscendC::TPosition::VECOUT, 2> qCopy;
     pipe.InitBuffer(qCopy, 2, kRowChunk * sizeof(T));
 
+    const uint32_t src_stride = (p.reserved != 0u) ? p.reserved : p.cols;
     AscendC::GlobalTensor<T> gS, gD;
     gS.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(static_cast<uintptr_t>(p.src)),
-                       static_cast<uint64_t>(p.src_rows) * p.cols);
+                       static_cast<uint64_t>(p.src_rows) * src_stride);
     gD.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(static_cast<uintptr_t>(p.dst)),
                        static_cast<uint64_t>(p.n_idx) * p.cols);
 
     for (uint32_t i = 0; i < p.n_idx; ++i) {
         const int64_t row = read_idx(p.idx, i, is_i64);
-        copy_row_pipelined(gS, static_cast<uint64_t>(row) * p.cols,
+        copy_row_pipelined(gS, static_cast<uint64_t>(row) * src_stride,
                            gD, static_cast<uint64_t>(i) * p.cols, qCopy, p.cols);
     }
 }
@@ -342,14 +343,17 @@ __aicore__ inline void set_rows_impl(const asckit_rows_params_t& p) {
         return;
     }
 
+    const uint32_t dst_stride = (p.reserved != 0u) ? p.reserved : p.cols;
     AscendC::TPipe pipe;
     AscendC::TQueBind<AscendC::TPosition::VECIN, AscendC::TPosition::VECOUT, 2> qCopy;
     pipe.InitBuffer(qCopy, 2, kRowChunk * sizeof(T));
 
+    gD.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(static_cast<uintptr_t>(p.dst)),
+                       static_cast<uint64_t>(p.dst_rows) * dst_stride);
     for (uint32_t i = 0; i < p.n_idx; ++i) {
         const int64_t dst_row = read_idx(p.idx, i, is_i64);
         copy_row_pipelined(gS, static_cast<uint64_t>(i) * p.cols,
-                           gD, static_cast<uint64_t>(dst_row) * p.cols, qCopy, p.cols);
+                           gD, static_cast<uint64_t>(dst_row) * dst_stride, qCopy, p.cols);
     }
 }
 
