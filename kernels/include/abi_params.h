@@ -42,6 +42,17 @@ typedef struct asckit_q8_gemm_params {
     uint32_t reserved;
 } asckit_q8_gemm_params_t;
 
+typedef struct asckit_q4_multi_params {
+    uint64_t A_f32;
+    uint64_t B_qs[4];
+    uint64_t B_sc[4];
+    uint64_t C_f32[4];
+    uint32_t N[4];
+    uint32_t K;
+    uint32_t n_mats;
+    uint32_t reserved[2];
+} asckit_q4_multi_params_t;
+
 typedef struct asckit_ewise_params {
     uint64_t a;
     uint64_t b;

@@ -529,4 +529,123 @@ ASCKIT_API asckit_status_t asckit_gemv_q4_0_i4nz(asckit_ctx_t      ctx,
     return ASCKIT_OK;
 }
 
+ASCKIT_API asckit_status_t asckit_gemm_q4_0_i4nz_f16(asckit_ctx_t      ctx,
+                                                     int64_t           M,
+                                                     int64_t           N,
+                                                     int64_t           K,
+                                                     const aclFloat16* A_f16,
+                                                     const uint8_t*    B_qs_i4nz,
+                                                     const aclFloat16* B_scales_nz,
+                                                     float*            C_f32) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (!dims_fit_u32(M, N, K) || (M % 128) != 0 || (N % 128) != 0 || (K % 1024) != 0 ||
+        A_f16 == nullptr || B_qs_i4nz == nullptr || B_scales_nz == nullptr || C_f32 == nullptr) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_gemm_q4_0_i4nz_f16: invalid argument");
+    }
+
+    asckit_status_t st = ctx->ensure_device();
+    if (st != ASCKIT_OK) return st;
+
+    void* stub = nullptr;
+    std::string err;
+    st = ctx->loader.get_entry("gemm_q4_f16", "asckit_k_gemm_q4_0_i4nz_f16", &stub, &err);
+    if (st != ASCKIT_OK) return ctx->fail(st, err);
+
+    asckit_q8_gemm_params_t params{};
+    params.A_f32        = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(A_f16));
+    params.B_qs_i8      = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(B_qs_i4nz));
+    params.B_scales_f16 = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(B_scales_nz));
+    params.C_f32        = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(C_f32));
+    params.M            = static_cast<uint32_t>(M);
+    params.N            = static_cast<uint32_t>(N);
+    params.K            = static_cast<uint32_t>(K);
+
+    int32_t rt_err = 0;
+    st = ctx->loader.launch(stub, 1, &params, sizeof(params), ctx->stream, &rt_err, &err);
+    if (st != ASCKIT_OK) return ctx->fail(st, err, rt_err);
+    return ASCKIT_OK;
+}
+
+ASCKIT_API asckit_status_t asckit_gemm_q8_0_i8nz_f16(asckit_ctx_t      ctx,
+                                                     int64_t           M,
+                                                     int64_t           N,
+                                                     int64_t           K,
+                                                     const aclFloat16* A_f16,
+                                                     const int8_t*     B_qs_i8nz,
+                                                     const aclFloat16* B_scales_nz,
+                                                     float*            C_f32) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (!dims_fit_u32(M, N, K) || (M % 128) != 0 || (N % 128) != 0 || (K % 1024) != 0 ||
+        A_f16 == nullptr || B_qs_i8nz == nullptr || B_scales_nz == nullptr || C_f32 == nullptr) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_gemm_q8_0_i8nz_f16: invalid argument");
+    }
+
+    asckit_status_t st = ctx->ensure_device();
+    if (st != ASCKIT_OK) return st;
+
+    void* stub = nullptr;
+    std::string err;
+    st = ctx->loader.get_entry("gemm_q4_f16", "asckit_k_gemm_q8_0_i8nz_f16", &stub, &err);
+    if (st != ASCKIT_OK) return ctx->fail(st, err);
+
+    asckit_q8_gemm_params_t params{};
+    params.A_f32        = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(A_f16));
+    params.B_qs_i8      = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(B_qs_i8nz));
+    params.B_scales_f16 = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(B_scales_nz));
+    params.C_f32        = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(C_f32));
+    params.M            = static_cast<uint32_t>(M);
+    params.N            = static_cast<uint32_t>(N);
+    params.K            = static_cast<uint32_t>(K);
+
+    int32_t rt_err = 0;
+    st = ctx->loader.launch(stub, 1, &params, sizeof(params), ctx->stream, &rt_err, &err);
+    if (st != ASCKIT_OK) return ctx->fail(st, err, rt_err);
+    return ASCKIT_OK;
+}
+
+ASCKIT_API asckit_status_t asckit_gemv_q4_0_i4nz_multi(asckit_ctx_t             ctx,
+                                                       int64_t                  K,
+                                                       const float*             A_f32,
+                                                       int32_t                  n_mats,
+                                                       const int64_t*           Ns,
+                                                       const uint8_t* const*    B_qs_list,
+                                                       const aclFloat16* const* B_scales_list,
+                                                       float* const*            C_f32_list) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (A_f32 == nullptr || Ns == nullptr || B_qs_list == nullptr || B_scales_list == nullptr ||
+        C_f32_list == nullptr || n_mats < 1 || n_mats > 4 || K <= 0 || (K % 1024) != 0 || K > 8192) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_gemv_q4_0_i4nz_multi: invalid argument");
+    }
+    asckit_q4_multi_params_t params{};
+    params.A_f32  = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(A_f32));
+    params.K      = static_cast<uint32_t>(K);
+    params.n_mats = static_cast<uint32_t>(n_mats);
+    for (int32_t i = 0; i < n_mats; ++i) {
+        if (Ns[i] <= 0 || (Ns[i] % 128) != 0 || B_qs_list[i] == nullptr ||
+            B_scales_list[i] == nullptr || C_f32_list[i] == nullptr) {
+            return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_gemv_q4_0_i4nz_multi: invalid matrix entry");
+        }
+        params.N[i]     = static_cast<uint32_t>(Ns[i]);
+        params.B_qs[i]  = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(B_qs_list[i]));
+        params.B_sc[i]  = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(B_scales_list[i]));
+        params.C_f32[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(C_f32_list[i]));
+    }
+
+    asckit_status_t st = ctx->ensure_device();
+    if (st != ASCKIT_OK) return st;
+
+    void* stub = nullptr;
+    std::string err;
+    st = ctx->loader.get_entry("gemv_q4", "asckit_k_gemv_q4_0_i4nz_multi", &stub, &err);
+    if (st != ASCKIT_OK) return ctx->fail(st, err);
+
+    int32_t rt_err = 0;
+    st = ctx->loader.launch(stub, 1, &params, sizeof(params), ctx->stream, &rt_err, &err);
+    if (st != ASCKIT_OK) return ctx->fail(st, err, rt_err);
+    return ASCKIT_OK;
+}
+
 }  // extern "C"

@@ -130,6 +130,34 @@ __aicore__ inline void mul_row_brc_128_f32(
     }
 }
 
+// dst[r, 0..cols-1] = src[r, 0..cols-1] - sc[r]  (cols multiple of 64, no Brcb, no mem_bar)
+__aicore__ inline void sub_row_brc_pow2_f32(
+    const AscendC::LocalTensor<float>& dst,
+    const AscendC::LocalTensor<float>& src,
+    const AscendC::LocalTensor<float>& sc,
+    uint32_t cols,
+    uint32_t rows) {
+    __ubuf__ float* pD = (__ubuf__ float*)dst.GetPhyAddr();
+    __ubuf__ float* pS = (__ubuf__ float*)src.GetPhyAddr();
+    __ubuf__ float* pC = (__ubuf__ float*)sc.GetPhyAddr();
+    const uint16_t n_chunks = static_cast<uint16_t>(cols / 64u);
+    const uint16_t n_rows   = static_cast<uint16_t>(rows);
+    __VEC_SCOPE__ {
+        vector_f32 a, s, d;
+        vector_bool preg = pset_b32(PAT_ALL);
+        for (uint16_t r = 0; r < n_rows; ++r) {
+            const uint32_t ro = static_cast<uint32_t>(r) * cols;
+            vlds(s, pC, r, BRC_B32);
+            for (uint16_t c = 0; c < n_chunks; ++c) {
+                const uint32_t o = ro + static_cast<uint32_t>(c) * 64u;
+                vlds(a, pS + o, 0, NORM);
+                vsub(d, a, s, preg, MODE_ZEROING);
+                vsts(d, pD + o, 0, NORM_B32, preg);
+            }
+        }
+    }
+}
+
 // dst[r, 0..cols-1] = src[r, 0..cols-1] * sc[r]  (cols multiple of 64, no Brcb, no mem_bar)
 __aicore__ inline void mul_row_brc_pow2_f32(
     const AscendC::LocalTensor<float>& dst,

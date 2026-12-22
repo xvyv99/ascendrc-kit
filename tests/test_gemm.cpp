@@ -735,3 +735,146 @@ TEST_F(AsckitFixture, Q4I4NzSlab1024RoundtripGemv) {
         asckit::test::expect_allclose(ref.data(), dC.download().data(), sC, 8e-2, 1e-2, "q4_i4nz_deq_f16nz");
     }
 }
+
+TEST_F(AsckitFixture, FusedQ4AndQ8PrefillGemmAndMultiGemv) {
+    // 1. Test fused Q4_0 i4nz -> FP16 Cube GEMM (single-slab and multi-slab atomicAdd M=256, K=2048).
+    struct Shape { int64_t M, N, K; const char* name; };
+    const Shape shapes[] = {
+        { 128, 1024, 1024, "q4_f16_128x1024x1024" },
+        { 256, 1024, 2048, "q4_f16_256x1024x2048" },
+        { 256,  512, 1024, "q4_f16_256x512x1024"  },
+    };
+    for (const auto& tc : shapes) {
+        const size_t sA = static_cast<size_t>(tc.M * tc.K);
+        const size_t sB = static_cast<size_t>(tc.N * tc.K);
+        const size_t sS = sB / 32;
+        const size_t sC = static_cast<size_t>(tc.M * tc.N);
+        const size_t n_blocks_k = static_cast<size_t>(tc.K / 32);
+
+        auto hAh  = asckit::test::gen_uniform_f16(sA, -0.5f, 0.5f, 801);
+        auto hQ4  = asckit::test::gen_uniform_i8(sB, 0, 15, 811);
+        auto hScH = asckit::test::gen_uniform_f16(sS, 0.01f, 0.05f, 821);
+
+        std::vector<float> hA(sA), hB_deq(sB);
+        for (size_t i = 0; i < sA; ++i) hA[i] = aclFloat16ToFloat(hAh[i]);
+        std::vector<uint8_t> aos(sS * 18);
+        for (int64_t n = 0; n < tc.N; ++n) {
+            for (size_t b = 0; b < n_blocks_k; ++b) {
+                uint8_t* blk = aos.data() + (static_cast<size_t>(n) * n_blocks_k + b) * 18;
+                std::memcpy(blk, &hScH[static_cast<size_t>(n) * n_blocks_k + b], 2);
+                const float s = aclFloat16ToFloat(hScH[static_cast<size_t>(n) * n_blocks_k + b]);
+                const size_t base = static_cast<size_t>(n * tc.K) + b * 32;
+                for (size_t j = 0; j < 16; ++j) {
+                    const uint8_t lo = static_cast<uint8_t>(hQ4[base + j] & 0x0F);
+                    const uint8_t hi = static_cast<uint8_t>(hQ4[base + j + 16] & 0x0F);
+                    blk[2 + j] = static_cast<uint8_t>(lo | (hi << 4));
+                }
+                for (int i = 0; i < 32; ++i) {
+                    hB_deq[base + i] = static_cast<float>(static_cast<int>(hQ4[base + i]) - 8) * s;
+                }
+            }
+        }
+        std::vector<uint8_t> qs_nz(sB / 2);
+        std::vector<aclFloat16> sc_nz(sS);
+        ASSERT_EQ(asckit_pack_q4_0_i4nz_slab1024(tc.N, tc.K, aos.data(), qs_nz.data(), sc_nz.data()), ASCKIT_OK);
+
+        auto ref = asckit::test::ref_gemm(hA, hB_deq, {}, tc.M, tc.N, tc.K, false, true);
+        asckit::test::GuardedBuffer<aclFloat16> dA(sA), dSc(sS);
+        asckit::test::GuardedBuffer<uint8_t> dQs(sB / 2);
+        asckit::test::GuardedBuffer<float> dC(sC);
+        dA.upload(hAh); dQs.upload(qs_nz); dSc.upload(sc_nz);
+        ASSERT_EQ(asckit_gemm_q4_0_i4nz_f16(ctx(), tc.M, tc.N, tc.K, dA.data(), dQs.data(), dSc.data(), dC.data()), ASCKIT_OK);
+        sync();
+        dC.check_guards();
+        asckit::test::expect_allclose(ref.data(), dC.download().data(), sC, 8e-2, 1e-2, tc.name);
+    }
+
+    // 2. Test fused Q8_0 i8nz -> FP16 Cube GEMM (single-slab and multi-slab atomicAdd M=256, K=2048).
+    {
+        const int64_t M = 256, N = 512, K = 2048;
+        const size_t sA = static_cast<size_t>(M * K), sB = static_cast<size_t>(N * K), sS = sB / 32, sC = static_cast<size_t>(M * N);
+        const size_t n_blocks_k = static_cast<size_t>(K / 32);
+        auto hAh  = asckit::test::gen_uniform_f16(sA, -0.5f, 0.5f, 831);
+        auto hQ8  = asckit::test::gen_uniform_i8(sB, -100, 100, 841);
+        auto hScH = asckit::test::gen_uniform_f16(sS, 0.002f, 0.01f, 851);
+        std::vector<float> hA(sA), hB_deq(sB);
+        for (size_t i = 0; i < sA; ++i) hA[i] = aclFloat16ToFloat(hAh[i]);
+        std::vector<uint8_t> aos(sS * 34);
+        for (int64_t n = 0; n < N; ++n) {
+            for (size_t b = 0; b < n_blocks_k; ++b) {
+                uint8_t* blk = aos.data() + (static_cast<size_t>(n) * n_blocks_k + b) * 34;
+                std::memcpy(blk, &hScH[static_cast<size_t>(n) * n_blocks_k + b], 2);
+                const float s = aclFloat16ToFloat(hScH[static_cast<size_t>(n) * n_blocks_k + b]);
+                const size_t base = static_cast<size_t>(n * K) + b * 32;
+                std::memcpy(blk + 2, &hQ8[base], 32);
+                for (int i = 0; i < 32; ++i) hB_deq[base + i] = static_cast<float>(hQ8[base + i]) * s;
+            }
+        }
+        std::vector<int8_t> qs_nz(sB);
+        std::vector<aclFloat16> sc_nz(sS);
+        ASSERT_EQ(asckit_pack_q8_0_i8nz_slab1024(N, K, aos.data(), qs_nz.data(), sc_nz.data()), ASCKIT_OK);
+        auto ref = asckit::test::ref_gemm(hA, hB_deq, {}, M, N, K, false, true);
+        asckit::test::GuardedBuffer<aclFloat16> dA(sA), dSc(sS);
+        asckit::test::GuardedBuffer<int8_t> dQs(sB);
+        asckit::test::GuardedBuffer<float> dC(sC);
+        dA.upload(hAh); dQs.upload(qs_nz); dSc.upload(sc_nz);
+        ASSERT_EQ(asckit_gemm_q8_0_i8nz_f16(ctx(), M, N, K, dA.data(), dQs.data(), dSc.data(), dC.data()), ASCKIT_OK);
+        sync();
+        dC.check_guards();
+        asckit::test::expect_allclose(ref.data(), dC.download().data(), sC, 8e-2, 1e-2, "q8_f16_256x512x2048");
+    }
+
+    // 3. Test multi-output Q4_0 GEMV (QKV n=3 sharing A[0..1023]).
+    {
+        const int64_t K = 1024;
+        const int64_t Ns[3] = { 2048, 1024, 1024 };
+        const size_t n_blocks_k = static_cast<size_t>(K / 32);
+        auto hA = asckit::test::gen_uniform_f32(static_cast<size_t>(K), -1.0f, 1.0f, 861);
+        asckit::test::GuardedBuffer<float> dA(static_cast<size_t>(K));
+        dA.upload(hA);
+
+        asckit::test::GuardedBuffer<uint8_t> dQs0(Ns[0] * K / 2), dQs1(Ns[1] * K / 2), dQs2(Ns[2] * K / 2);
+        asckit::test::GuardedBuffer<aclFloat16> dSc0(Ns[0] * K / 32), dSc1(Ns[1] * K / 32), dSc2(Ns[2] * K / 32);
+        asckit::test::GuardedBuffer<float> dCs0(Ns[0]), dCs1(Ns[1]), dCs2(Ns[2]);
+        asckit::test::GuardedBuffer<float> dCr0(Ns[0]), dCr1(Ns[1]), dCr2(Ns[2]);
+        asckit::test::GuardedBuffer<uint8_t>*    dQs[3]  = { &dQs0, &dQs1, &dQs2 };
+        asckit::test::GuardedBuffer<aclFloat16>* dSc[3]  = { &dSc0, &dSc1, &dSc2 };
+        asckit::test::GuardedBuffer<float>*      dCs[3]  = { &dCs0, &dCs1, &dCs2 };
+        asckit::test::GuardedBuffer<float>*      dCref[3]= { &dCr0, &dCr1, &dCr2 };
+        const uint8_t* qs_p[3];
+        const aclFloat16* sc_p[3];
+        float* c_p[3];
+        for (int m = 0; m < 3; ++m) {
+            const size_t sB = static_cast<size_t>(Ns[m] * K), sS = sB / 32;
+            auto hQ4  = asckit::test::gen_uniform_i8(sB, 0, 15, 870 + m);
+            auto hScH = asckit::test::gen_uniform_f16(sS, 0.01f, 0.08f, 880 + m);
+            std::vector<uint8_t> aos(sS * 18);
+            for (int64_t n = 0; n < Ns[m]; ++n) {
+                for (size_t b = 0; b < n_blocks_k; ++b) {
+                    uint8_t* blk = aos.data() + (static_cast<size_t>(n) * n_blocks_k + b) * 18;
+                    std::memcpy(blk, &hScH[static_cast<size_t>(n) * n_blocks_k + b], 2);
+                    const size_t base = static_cast<size_t>(n * K) + b * 32;
+                    for (size_t j = 0; j < 16; ++j) {
+                        blk[2 + j] = static_cast<uint8_t>((hQ4[base + j] & 0x0F) | ((hQ4[base + j + 16] & 0x0F) << 4));
+                    }
+                }
+            }
+            std::vector<uint8_t> qs_nz(sB / 2);
+            std::vector<aclFloat16> sc_nz(sS);
+            ASSERT_EQ(asckit_pack_q4_0_i4nz_slab1024(Ns[m], K, aos.data(), qs_nz.data(), sc_nz.data()), ASCKIT_OK);
+            dQs[m]->upload(qs_nz);
+            dSc[m]->upload(sc_nz);
+            qs_p[m] = dQs[m]->data();
+            sc_p[m] = dSc[m]->data();
+            c_p[m]  = dCs[m]->data();
+            ASSERT_EQ(asckit_gemv_q4_0_i4nz(ctx(), 1, Ns[m], K, dA.data(), qs_p[m], sc_p[m], dCref[m]->data()), ASCKIT_OK);
+        }
+        ASSERT_EQ(asckit_gemv_q4_0_i4nz_multi(ctx(), K, dA.data(), 3, Ns, qs_p, sc_p, c_p), ASCKIT_OK);
+        sync();
+        for (int m = 0; m < 3; ++m) {
+            dCs[m]->check_guards();
+            asckit::test::expect_allclose(dCref[m]->download().data(), dCs[m]->download().data(),
+                                          static_cast<size_t>(Ns[m]), 1e-5, 1e-5, "q4_multi_qkv");
+        }
+    }
+}

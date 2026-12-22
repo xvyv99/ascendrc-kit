@@ -277,59 +277,26 @@ extern "C" __global__ __aicore__ void asckit_k_softmax_f32(asckit_softmax_params
                 AscendC::PipeBarrier<PIPE_V>();
             }
 
-            // 1. Batched row max -> broadcast to 8-float blocks (ZERO GetValue / ZERO PIPE_ALL!)
+            // 1. Batched row max
             max_rows_pow2_f32(ubMax, lX, ubTmpA, rn, cols);
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Brcb(ubBrcb, ubMax, static_cast<uint8_t>(srn_pad / 8u), brcb_p);
-            AscendC::PipeBarrier<PIPE_V>();
 
-            // 2. Subtract row max & single vector Exp across all rn * cols elements!
+            // 2. Subtract row max & single vector Exp across all rn * cols elements (zero mem_bar, no Brcb!)
             auto lD = qD.AllocTensor<float>();
-            const uint32_t c_chunks = cols / 64u;
-            if (cols <= 1024u) {
-                const AscendC::BinaryRepeatParams bp(1, 1, 0,
-                                                     static_cast<uint8_t>(cols / 8u),
-                                                     static_cast<uint8_t>(cols / 8u), 1);
-                for (uint32_t c = 0; c < c_chunks; ++c) {
-                    AscendC::Sub(lD[c * 64u], lX[c * 64u], ubBrcb, 64u,
-                                 static_cast<uint8_t>(rn), bp);
-                }
-            } else {
-                const AscendC::BinaryRepeatParams bp(1, 1, 0, 8, 8, 0);
-                for (uint32_t i = 0; i < rn; ++i) {
-                    AscendC::Sub(lD[i * cols], lX[i * cols], ubBrcb[i * 8u], 64u,
-                                 static_cast<uint8_t>(c_chunks), bp);
-                }
-            }
+            asckit::vec::sub_row_brc_pow2_f32(lD, lX, ubMax, cols, rn);
             qX.FreeTensor(lX);
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::Exp(lD, lD, el);
             AscendC::PipeBarrier<PIPE_V>();
 
-            // 3. Batched row sum + single vector NR reciprocal + Brcb!
+            // 3. Batched row sum + single vector NR reciprocal
             sum_rows_pow2_f32(ubSum, lD, ubTmpA, ubTmpB, rn, cols);
             AscendC::PipeBarrier<PIPE_V>();
             asckit::vec::reciprocal_nr_f32(ubInvS, ubSum, ubTmp, srn_pad);
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Brcb(ubBrcb, ubInvS, static_cast<uint8_t>(srn_pad / 8u), brcb_p);
-            AscendC::PipeBarrier<PIPE_V>();
 
-            // 4. Scale & burst store (ZERO GetValue!)
-            if (cols <= 1024u) {
-                const AscendC::BinaryRepeatParams bp(1, 1, 0,
-                                                     static_cast<uint8_t>(cols / 8u),
-                                                     static_cast<uint8_t>(cols / 8u), 1);
-                for (uint32_t c = 0; c < c_chunks; ++c) {
-                    AscendC::Mul(lD[c * 64u], lD[c * 64u], ubBrcb, 64u,
-                                 static_cast<uint8_t>(rn), bp);
-                }
-            } else {
-                const AscendC::BinaryRepeatParams bp(1, 1, 0, 8, 8, 0);
-                for (uint32_t i = 0; i < rn; ++i) {
-                    AscendC::Mul(lD[i * cols], lD[i * cols], ubBrcb[i * 8u], 64u,
-                                 static_cast<uint8_t>(c_chunks), bp);
-                }
-            }
+            // 4. Scale & burst store (zero mem_bar, no Brcb!)
+            asckit::vec::mul_row_brc_pow2_f32(lD, lD, ubInvS, cols, rn);
             qD.EnQue(lD);
             lD = qD.template DeQue<float>();
             AscendC::DataCopy(gD[off], lD, el);

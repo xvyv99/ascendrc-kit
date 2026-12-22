@@ -103,7 +103,17 @@ asckit_add_kernel(
     SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gemm/gemv_q4.cpp"
     ENTRIES
         asckit_k_gemv_q4_0_i4nz
+        asckit_k_gemv_q4_0_i4nz_multi
         asckit_k_dequant_q4_0_i4nz_to_f16
+)
+
+asckit_add_kernel(
+    NAME gemm_q4_f16
+    NO_AUTO_SYNC
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gemm/gemm_q4_f16.cpp"
+    ENTRIES
+        asckit_k_gemm_q4_0_i4nz_f16
+        asckit_k_gemm_q8_0_i8nz_f16
 )
 
 asckit_add_kernel(

@@ -51,12 +51,12 @@ __aicore__ inline void unpack_q4_u16_fused4(
     }
 }
 
-// 4-engine overlapped Q4_0 i4nz-slab1024 -> int8 C0=32 GEMV (M == 1, N % 128 == 0, K % 1024 == 0, K <= 8192).
-// Overlaps MTE2 (next+1 GM->UB) || PIPE_V (next 4x-unrolled unpack) || MTE3 (next UB->L1)
-//       || MTE1+M+FIX (current 16x Mmad + 16x Fixpipe) with 1-shot 2048-elem epilogue!
-extern "C" __global__ __aicore__ void asckit_k_gemv_q4_0_i4nz(asckit_q8_gemm_params_t p) {
-    const uint32_t M = p.M, N = p.N, K = p.K;
-    if (M != 1u || N == 0u || K == 0u || (N % 128u) != 0u || (K % 1024u) != 0u || K > 8192u) {
+// Shared 4-engine overlapped Q4_0 i4nz-slab1024 -> int8 C0=32 GEMV for 1..4 matrices sharing A[0..K-1].
+// Quantizes A into L1 ONCE and streams all weight matrices back-to-back in ONE kernel launch!
+__aicore__ inline void gemv_q4_i4nz_multi_impl(const asckit_q4_multi_params_t& mp_in) {
+    const uint32_t K = mp_in.K;
+    const uint32_t n_mats = mp_in.n_mats;
+    if (n_mats == 0u || n_mats > 4u || K == 0u || (K % 1024u) != 0u || K > 8192u) {
         return;
     }
 
@@ -75,20 +75,11 @@ extern "C" __global__ __aicore__ void asckit_k_gemv_q4_0_i4nz(asckit_q8_gemm_par
     constexpr uint32_t kNTB      = 32u;
     constexpr uint16_t nB        = BN / 16u;                     // 8
 
-    const uint32_t nTiles  = N / BN;
     const uint32_t nSlabs  = K / kSlab;
     const uint32_t nHalves = nSlabs * 2u;
-    const uint64_t total_halves = static_cast<uint64_t>(nTiles) * nHalves;
 
-    AscendC::GlobalTensor<float>    gA, gC;
-    AscendC::GlobalTensor<uint16_t> gQs;
-    AscendC::GlobalTensor<half>     gSc;
-    gA.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.A_f32)), K);
-    gQs.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(static_cast<uintptr_t>(p.B_qs_i8)),
-                        total_halves * kHalfU16);
-    gSc.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(static_cast<uintptr_t>(p.B_scales_f16)),
-                        total_halves * kHalfSc);
-    gC.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.C_f32)), N);
+    AscendC::GlobalTensor<float> gA;
+    gA.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(mp_in.A_f32)), K);
 
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::A1>  bufA1;
@@ -223,6 +214,20 @@ extern "C" __global__ __aicore__ void asckit_k_gemv_q4_0_i4nz(asckit_q8_gemm_par
     AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
     AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID1);
     AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+
+    for (uint32_t mat = 0u; mat < n_mats; ++mat) {
+        const uint32_t N = mp_in.N[mat];
+        if (N == 0u || (N % 128u) != 0u) continue;
+        const uint32_t nTiles       = N / BN;
+        const uint64_t total_halves = static_cast<uint64_t>(nTiles) * nHalves;
+        AscendC::GlobalTensor<uint16_t> gQs;
+        AscendC::GlobalTensor<half>     gSc;
+        AscendC::GlobalTensor<float>    gC;
+        gQs.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(static_cast<uintptr_t>(mp_in.B_qs[mat])),
+                            total_halves * kHalfU16);
+        gSc.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(static_cast<uintptr_t>(mp_in.B_sc[mat])),
+                            total_halves * kHalfSc);
+        gC.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(mp_in.C_f32[mat])), N);
 
     for (uint32_t nb = 0u; nb < nTiles; nb += kNTB) {
         const uint32_t nt_cnt = (nTiles - nb < kNTB) ? (nTiles - nb) : kNTB;
@@ -430,6 +435,7 @@ extern "C" __global__ __aicore__ void asckit_k_gemv_q4_0_i4nz(asckit_q8_gemm_par
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1);
     }
+    }  // for (mat)
 
     AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
@@ -439,6 +445,23 @@ extern "C" __global__ __aicore__ void asckit_k_gemv_q4_0_i4nz(asckit_q8_gemm_par
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
     AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
     AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID1);
+}
+
+extern "C" __global__ __aicore__ void asckit_k_gemv_q4_0_i4nz(asckit_q8_gemm_params_t p) {
+    if (p.M != 1u) return;
+    asckit_q4_multi_params_t mp{};
+    mp.A_f32   = p.A_f32;
+    mp.B_qs[0] = p.B_qs_i8;
+    mp.B_sc[0] = p.B_scales_f16;
+    mp.C_f32[0]= p.C_f32;
+    mp.N[0]    = p.N;
+    mp.K       = p.K;
+    mp.n_mats  = 1u;
+    gemv_q4_i4nz_multi_impl(mp);
+}
+
+extern "C" __global__ __aicore__ void asckit_k_gemv_q4_0_i4nz_multi(asckit_q4_multi_params_t p) {
+    gemv_q4_i4nz_multi_impl(p);
 }
 
 // 4x-unrolled full-width 256B split: [128, 32] -> [2, 128, 16] half/uint16 via dav-m300 vsldb(blkStride=2)!

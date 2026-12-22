@@ -166,6 +166,36 @@ ASCKIT_API asckit_status_t asckit_dequant_q4_0_i4nz_to_f16(asckit_ctx_t      ctx
                                                            const uint8_t*    src_qs_i4nz,
                                                            const aclFloat16* src_scales_nz,
                                                            aclFloat16*       dst_f16_nz);
+/* Fused Q4_0 i4nz / Q8_0 i8nz -> FP16 Cube GEMM (M % 128 == 0, N % 128 == 0, K % 1024 == 0).
+ * Eliminates dequant FP16 weight DDR write/read roundtrip completely!
+ */
+ASCKIT_API asckit_status_t asckit_gemm_q4_0_i4nz_f16(asckit_ctx_t      ctx,
+                                                     int64_t           M,
+                                                     int64_t           N,
+                                                     int64_t           K,
+                                                     const aclFloat16* A_f16,
+                                                     const uint8_t*    B_qs_i4nz,
+                                                     const aclFloat16* B_scales_nz,
+                                                     float*            C_f32);
+ASCKIT_API asckit_status_t asckit_gemm_q8_0_i8nz_f16(asckit_ctx_t      ctx,
+                                                     int64_t           M,
+                                                     int64_t           N,
+                                                     int64_t           K,
+                                                     const aclFloat16* A_f16,
+                                                     const int8_t*     B_qs_i8nz,
+                                                     const aclFloat16* B_scales_nz,
+                                                     float*            C_f32);
+/* Multi-output Q4_0 i4nz decode GEMV (QKV n=3 or Gate+Up n=2, max n_mats=4):
+ * Quantizes A[0..K-1] ONCE into L1 and streams all weight matrices in ONE launch!
+ */
+ASCKIT_API asckit_status_t asckit_gemv_q4_0_i4nz_multi(asckit_ctx_t             ctx,
+                                                       int64_t                  K,
+                                                       const float*             A_f32,
+                                                       int32_t                  n_mats,
+                                                       const int64_t*           Ns,
+                                                       const uint8_t* const*    B_qs_list,
+                                                       const aclFloat16* const* B_scales_list,
+                                                       float* const*            C_f32_list);
 
 /* -- Matrix multiplication (C = alpha * op(A) * op(B) + beta * C) ---------- */
 
