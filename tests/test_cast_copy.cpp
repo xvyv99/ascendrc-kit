@@ -38,7 +38,7 @@ TEST_P(CastSizeTest, F32ToF16) {
     asckit::test::GuardedBuffer<aclFloat16> d_dst(static_cast<size_t>(n));
     d_src.upload(hx);
 
-    ASSERT_EQ(asckit_cast(ctx(), d_src.data(), ACL_FLOAT, d_dst.data(), ACL_FLOAT16, n), ASCKIT_OK);
+    ASSERT_EQ(asckit_core_cast(ctx(), d_src.data(), ACL_FLOAT, d_dst.data(), ACL_FLOAT16, n), ASCKIT_OK);
     sync();
     d_dst.check_guards();
 
@@ -62,7 +62,7 @@ TEST_P(CastSizeTest, F16ToF32) {
     asckit::test::GuardedBuffer<float>      d_dst(static_cast<size_t>(n));
     d_src.upload(hx);
 
-    ASSERT_EQ(asckit_cast(ctx(), d_src.data(), ACL_FLOAT16, d_dst.data(), ACL_FLOAT, n), ASCKIT_OK);
+    ASSERT_EQ(asckit_core_cast(ctx(), d_src.data(), ACL_FLOAT16, d_dst.data(), ACL_FLOAT, n), ASCKIT_OK);
     sync();
     d_dst.check_guards();
 
@@ -84,8 +84,8 @@ TEST_P(CastSizeTest, F32ToBf16AndBack) {
     asckit::test::GuardedBuffer<float>    d_out(static_cast<size_t>(n));
     d_src.upload(hx);
 
-    ASSERT_EQ(asckit_cast(ctx(), d_src.data(), ACL_FLOAT, d_bf.data(), ACL_BF16, n), ASCKIT_OK);
-    ASSERT_EQ(asckit_cast(ctx(), d_bf.data(), ACL_BF16, d_out.data(), ACL_FLOAT, n), ASCKIT_OK);
+    ASSERT_EQ(asckit_core_cast(ctx(), d_src.data(), ACL_FLOAT, d_bf.data(), ACL_BF16, n), ASCKIT_OK);
+    ASSERT_EQ(asckit_core_cast(ctx(), d_bf.data(), ACL_BF16, d_out.data(), ACL_FLOAT, n), ASCKIT_OK);
     sync();
     d_bf.check_guards();
     d_out.check_guards();
@@ -106,7 +106,7 @@ TEST_P(CastSizeTest, I32ToF32) {
     asckit::test::GuardedBuffer<float>   d_dst(static_cast<size_t>(n));
     d_src.upload(hx);
 
-    ASSERT_EQ(asckit_cast(ctx(), d_src.data(), ACL_INT32, d_dst.data(), ACL_FLOAT, n), ASCKIT_OK);
+    ASSERT_EQ(asckit_core_cast(ctx(), d_src.data(), ACL_INT32, d_dst.data(), ACL_FLOAT, n), ASCKIT_OK);
     sync();
     d_dst.check_guards();
 
@@ -126,7 +126,7 @@ TEST_P(CastSizeTest, F32ToI32) {
     asckit::test::GuardedBuffer<int32_t> d_dst(static_cast<size_t>(n));
     d_src.upload(hx);
 
-    ASSERT_EQ(asckit_cast(ctx(), d_src.data(), ACL_FLOAT, d_dst.data(), ACL_INT32, n), ASCKIT_OK);
+    ASSERT_EQ(asckit_core_cast(ctx(), d_src.data(), ACL_FLOAT, d_dst.data(), ACL_INT32, n), ASCKIT_OK);
     sync();
     d_dst.check_guards();
 
@@ -149,7 +149,7 @@ TEST_P(CastSizeTest, F16ToI8) {
     asckit::test::GuardedBuffer<int8_t>     d_dst(static_cast<size_t>(n));
     d_src.upload(hx);
 
-    ASSERT_EQ(asckit_cast(ctx(), d_src.data(), ACL_FLOAT16, d_dst.data(), ACL_INT8, n), ASCKIT_OK);
+    ASSERT_EQ(asckit_core_cast(ctx(), d_src.data(), ACL_FLOAT16, d_dst.data(), ACL_INT8, n), ASCKIT_OK);
     sync();
     d_dst.check_guards();
 
@@ -169,7 +169,7 @@ TEST_P(CastSizeTest, I8ToF16) {
     asckit::test::GuardedBuffer<aclFloat16> d_dst(static_cast<size_t>(n));
     d_src.upload(hx);
 
-    ASSERT_EQ(asckit_cast(ctx(), d_src.data(), ACL_INT8, d_dst.data(), ACL_FLOAT16, n), ASCKIT_OK);
+    ASSERT_EQ(asckit_core_cast(ctx(), d_src.data(), ACL_INT8, d_dst.data(), ACL_FLOAT16, n), ASCKIT_OK);
     sync();
     d_dst.check_guards();
 
@@ -189,7 +189,7 @@ TEST_P(CastSizeTest, CopyBytes) {
     asckit::test::GuardedBuffer<uint8_t> d_dst(nbytes);
     d_src.upload(hx);
 
-    ASSERT_EQ(asckit_copy_bytes(ctx(), d_src.data(), d_dst.data(), nbytes), ASCKIT_OK);
+    ASSERT_EQ(asckit_core_copy(ctx(), d_src.data(), d_dst.data(), nbytes), ASCKIT_OK);
     sync();
     d_dst.check_guards();
 
@@ -210,7 +210,7 @@ TEST_F(AsckitFixture, CastTensorView) {
 
     asckit_tensor_t ts = asckit_make_tensor_2d(d_src.data(), ACL_FLOAT, n0, n1);
     asckit_tensor_t td = asckit_make_tensor_2d(d_dst.data(), ACL_FLOAT16, n0, n1);
-    ASSERT_EQ(asckit_cast_tensor(ctx(), &ts, &td), ASCKIT_OK);
+    ASSERT_EQ(asckit_core_cast_tensor(ctx(), &ts, &td), ASCKIT_OK);
     sync();
     d_dst.check_guards();
 
@@ -223,5 +223,5 @@ TEST_F(AsckitFixture, CastTensorView) {
 
     // Mismatched shape must be rejected.
     asckit_tensor_t bad = asckit_make_tensor_2d(d_dst.data(), ACL_FLOAT16, n0 + 1, n1);
-    EXPECT_EQ(asckit_cast_tensor(ctx(), &ts, &bad), ASCKIT_ERR_INVALID_ARG);
+    EXPECT_EQ(asckit_core_cast_tensor(ctx(), &ts, &bad), ASCKIT_ERR_INVALID_ARG);
 }

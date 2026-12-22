@@ -15,7 +15,7 @@ extern "C" {
 #endif
 
 #define ASCKIT_VERSION_MAJOR 0
-#define ASCKIT_VERSION_MINOR 2
+#define ASCKIT_VERSION_MINOR 3
 #define ASCKIT_VERSION_PATCH 0
 
 #define ASCKIT_NO_TRANS 0

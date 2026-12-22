@@ -90,7 +90,7 @@ TEST_F(Phase3Test, EwiseBinaryF32ModesAndShapes) {
                     ref[r * c.cols + col] = ref_ewise(op, hA[r * c.cols + col], bv);
                 }
             }
-            ASSERT_EQ(asckit_ewise_binary(ctx(), op, ACL_FLOAT,
+            ASSERT_EQ(asckit_core_ewise(ctx(), op, ACL_FLOAT,
                                           dA.data(), dB.data(), dD.data(),
                                           c.rows, c.cols, c.brows, c.bcols),
                       ASCKIT_OK) << asckit_ctx_get_last_error(ctx());
@@ -135,7 +135,7 @@ TEST_F(Phase3Test, EwiseBinaryF16ModesAndShapes) {
                     ref[r * c.cols + col] = ref_ewise(op, hA[r * c.cols + col], bv);
                 }
             }
-            ASSERT_EQ(asckit_ewise_binary(ctx(), op, ACL_FLOAT16,
+            ASSERT_EQ(asckit_core_ewise(ctx(), op, ACL_FLOAT16,
                                           dA.data(), dB.data(), dD.data(),
                                           c.rows, c.cols, c.brows, c.bcols),
                       ASCKIT_OK) << asckit_ctx_get_last_error(ctx());
@@ -156,7 +156,7 @@ TEST_F(Phase3Test, ScaleAndClampF32) {
         const float scale = 0.25f, bias = -1.5f;
         std::vector<float> ref_s(static_cast<size_t>(n));
         for (int64_t i = 0; i < n; ++i) ref_s[i] = hX[i] * scale + bias;
-        ASSERT_EQ(asckit_scale_f32(ctx(), dX.data(), dD.data(), n, scale, bias), ASCKIT_OK)
+        ASSERT_EQ(asckit_core_scale_f32(ctx(), dX.data(), dD.data(), n, scale, bias), ASCKIT_OK)
             << asckit_ctx_get_last_error(ctx());
         sync();
         dD.check_guards();
@@ -166,7 +166,7 @@ TEST_F(Phase3Test, ScaleAndClampF32) {
         const float lo = -2.5f, hi = 3.25f;
         std::vector<float> ref_c(static_cast<size_t>(n));
         for (int64_t i = 0; i < n; ++i) ref_c[i] = std::max(lo, std::min(hi, hX[i]));
-        ASSERT_EQ(asckit_clamp_f32(ctx(), dX.data(), dD.data(), n, lo, hi), ASCKIT_OK)
+        ASSERT_EQ(asckit_core_clamp_f32(ctx(), dX.data(), dD.data(), n, lo, hi), ASCKIT_OK)
             << asckit_ctx_get_last_error(ctx());
         sync();
         dD.check_guards();
@@ -194,7 +194,7 @@ TEST_F(Phase3Test, UnaryMathF32AndF16) {
         for (int64_t i = 0; i < n; ++i) ref[i] = ref_unary(op, hX[i]);
         asckit::test::GuardedBuffer<float> dX(static_cast<size_t>(n)), dD(static_cast<size_t>(n));
         dX.upload(hX);
-        ASSERT_EQ(asckit_unary_math(ctx(), op, ACL_FLOAT, dX.data(), dD.data(), n), ASCKIT_OK)
+        ASSERT_EQ(asckit_core_unary(ctx(), op, ACL_FLOAT, dX.data(), dD.data(), n), ASCKIT_OK)
             << asckit_ctx_get_last_error(ctx());
         sync();
         dD.check_guards();
@@ -208,7 +208,7 @@ TEST_F(Phase3Test, UnaryMathF32AndF16) {
         for (int64_t i = 0; i < n; ++i) ref_h[i] = ref_unary(op, hXf[i]);
         asckit::test::GuardedBuffer<aclFloat16> dXh(static_cast<size_t>(n)), dDh(static_cast<size_t>(n));
         dXh.upload(hXh);
-        ASSERT_EQ(asckit_unary_math(ctx(), op, ACL_FLOAT16, dXh.data(), dDh.data(), n), ASCKIT_OK)
+        ASSERT_EQ(asckit_core_unary(ctx(), op, ACL_FLOAT16, dXh.data(), dDh.data(), n), ASCKIT_OK)
             << asckit_ctx_get_last_error(ctx());
         sync();
         dDh.check_guards();
@@ -232,7 +232,7 @@ TEST_F(Phase3Test, GluF32AndF16) {
             asckit::test::GuardedBuffer<float> dG(static_cast<size_t>(n)), dU(static_cast<size_t>(n)), dD(static_cast<size_t>(n));
             dG.upload(hG);
             dU.upload(hU);
-            ASSERT_EQ(asckit_glu(ctx(), op, ACL_FLOAT, dG.data(), dU.data(), dD.data(), n), ASCKIT_OK)
+            ASSERT_EQ(asckit_core_glu(ctx(), op, ACL_FLOAT, dG.data(), dU.data(), dD.data(), n), ASCKIT_OK)
                 << asckit_ctx_get_last_error(ctx());
             sync();
             dD.check_guards();
@@ -248,7 +248,7 @@ TEST_F(Phase3Test, GluF32AndF16) {
             asckit::test::GuardedBuffer<aclFloat16> dGh(static_cast<size_t>(n)), dUh(static_cast<size_t>(n)), dDh(static_cast<size_t>(n));
             dGh.upload(hGh);
             dUh.upload(hUh);
-            ASSERT_EQ(asckit_glu(ctx(), op, ACL_FLOAT16, dGh.data(), dUh.data(), dDh.data(), n), ASCKIT_OK)
+            ASSERT_EQ(asckit_core_glu(ctx(), op, ACL_FLOAT16, dGh.data(), dUh.data(), dDh.data(), n), ASCKIT_OK)
                 << asckit_ctx_get_last_error(ctx());
             sync();
             dDh.check_guards();
@@ -271,7 +271,7 @@ TEST_F(Phase3Test, ActivationsExtremeRangeNoNaN) {
     dU.upload(hU);
 
     for (auto uop : { ASCKIT_UNARY_SIGMOID, ASCKIT_UNARY_TANH, ASCKIT_UNARY_SILU, ASCKIT_UNARY_GELU }) {
-        ASSERT_EQ(asckit_unary_math(ctx(), uop, ACL_FLOAT, dG.data(), dD.data(), n), ASCKIT_OK);
+        ASSERT_EQ(asckit_core_unary(ctx(), uop, ACL_FLOAT, dG.data(), dD.data(), n), ASCKIT_OK);
         sync();
         auto got = dD.download();
         for (int64_t i = 0; i < n; ++i) {
@@ -282,7 +282,7 @@ TEST_F(Phase3Test, ActivationsExtremeRangeNoNaN) {
     }
     for (auto gop : { ASCKIT_GLU_SWIGLU, ASCKIT_GLU_GEGLU }) {
         const auto act = (gop == ASCKIT_GLU_SWIGLU) ? ASCKIT_UNARY_SILU : ASCKIT_UNARY_GELU;
-        ASSERT_EQ(asckit_glu(ctx(), gop, ACL_FLOAT, dG.data(), dU.data(), dD.data(), n), ASCKIT_OK);
+        ASSERT_EQ(asckit_core_glu(ctx(), gop, ACL_FLOAT, dG.data(), dU.data(), dD.data(), n), ASCKIT_OK);
         sync();
         auto got = dD.download();
         for (int64_t i = 0; i < n; ++i) {
@@ -319,7 +319,7 @@ TEST_F(Phase3Test, RmsNormAndAddRmsNormF32) {
                     ref[r * cols + c] = hX[r * cols + c] * inv * (use_w ? hW[c] : 1.0f);
                 }
             }
-            ASSERT_EQ(asckit_rms_norm_f32(ctx(), rows, cols, dX.data(), use_w ? dW.data() : nullptr, dO.data(), eps),
+            ASSERT_EQ(asckit_core_rms_norm_f32(ctx(), rows, cols, dX.data(), use_w ? dW.data() : nullptr, dO.data(), eps),
                       ASCKIT_OK) << asckit_ctx_get_last_error(ctx());
             sync();
             dO.check_guards();
@@ -341,7 +341,7 @@ TEST_F(Phase3Test, RmsNormAndAddRmsNormF32) {
                     ref_norm[r * cols + c] = ref_sum[r * cols + c] * inv * hW[c];
                 }
             }
-            ASSERT_EQ(asckit_add_rms_norm_f32(ctx(), rows, cols, dX.data(), dR.data(), dW.data(),
+            ASSERT_EQ(asckit_llm_add_rms_norm_f32(ctx(), rows, cols, dX.data(), dR.data(), dW.data(),
                                               dO.data(), write_sum ? dSum.data() : nullptr, eps),
                       ASCKIT_OK) << asckit_ctx_get_last_error(ctx());
             sync();
@@ -392,7 +392,7 @@ TEST_F(Phase3Test, LayerNormF32) {
                     ref[r * cols + c] = v;
                 }
             }
-            ASSERT_EQ(asckit_layer_norm_f32(ctx(), rows, cols, dX.data(),
+            ASSERT_EQ(asckit_core_layer_norm_f32(ctx(), rows, cols, dX.data(),
                                             uw ? dW.data() : nullptr,
                                             ub ? dB.data() : nullptr,
                                             dO.data(), eps),
@@ -492,7 +492,7 @@ TEST_F(Phase3Test, RopeF32NormalNeoxFreqFactorsAndYarn) {
         dPos.upload(hPos);
         if (tc.use_ff) dFF.upload(hFF);
 
-        ASSERT_EQ(asckit_rope_f32(ctx(), dX.data(), dPos.data(), tc.use_ff ? dFF.data() : nullptr,
+        ASSERT_EQ(asckit_llm_rope_f32(ctx(), dX.data(), dPos.data(), tc.use_ff ? dFF.data() : nullptr,
                                   dD.data(), tc.ne0, tc.ne1, tc.ne2, tc.n_dims, tc.mode,
                                   tc.n_ctx_orig, tc.freq_base, tc.freq_scale, tc.ext_factor,
                                   tc.attn_factor, tc.beta_fast, tc.beta_slow),
@@ -543,7 +543,7 @@ TEST_F(Phase3Test, SoftmaxF32MaskModesAndSizes) {
                 }
                 for (int64_t c = 0; c < cols; ++c) ref[r * cols + c] = static_cast<float>(ref[r * cols + c] / sum);
             }
-            ASSERT_EQ(asckit_softmax_f32(ctx(), rows, cols, dX.data(), mask_ptr, mtype, mask_rows, dD.data(), scale),
+            ASSERT_EQ(asckit_core_softmax_f32(ctx(), rows, cols, dX.data(), mask_ptr, mtype, mask_rows, dD.data(), scale),
                       ASCKIT_OK) << asckit_ctx_get_last_error(ctx());
             sync();
             dD.check_guards();
@@ -600,9 +600,9 @@ TEST_F(Phase3Test, GetRowsAndSetRows) {
             const void* pidx = i64 ? static_cast<const void*>(dIdx64.data()) : static_cast<const void*>(dIdx32.data());
             const aclDataType idt = i64 ? ACL_INT64 : ACL_INT32;
 
-            ASSERT_EQ(asckit_get_rows(ctx(), ACL_FLOAT, dSrcF.data(), src_rows, cols, pidx, idt, n_idx, dDstF.data()),
+            ASSERT_EQ(asckit_core_get_rows(ctx(), ACL_FLOAT, dSrcF.data(), src_rows, cols, pidx, idt, n_idx, dDstF.data()),
                       ASCKIT_OK);
-            ASSERT_EQ(asckit_get_rows(ctx(), ACL_FLOAT16, dSrcH.data(), src_rows, cols, pidx, idt, n_idx, dDstH.data()),
+            ASSERT_EQ(asckit_core_get_rows(ctx(), ACL_FLOAT16, dSrcH.data(), src_rows, cols, pidx, idt, n_idx, dDstH.data()),
                       ASCKIT_OK);
             sync();
             dDstF.check_guards();
@@ -613,9 +613,9 @@ TEST_F(Phase3Test, GetRowsAndSetRows) {
             // set_rows (check updated AND untouched rows)
             dKvF.upload(hSrcF);
             dKvH.upload(hSrcH);
-            ASSERT_EQ(asckit_set_rows(ctx(), ACL_FLOAT, dUpF.data(), pidx, idt, n_idx, dKvF.data(), src_rows, cols),
+            ASSERT_EQ(asckit_core_set_rows(ctx(), ACL_FLOAT, dUpF.data(), pidx, idt, n_idx, dKvF.data(), src_rows, cols),
                       ASCKIT_OK);
-            ASSERT_EQ(asckit_set_rows(ctx(), ACL_FLOAT16, dUpH.data(), pidx, idt, n_idx, dKvH.data(), src_rows, cols),
+            ASSERT_EQ(asckit_core_set_rows(ctx(), ACL_FLOAT16, dUpH.data(), pidx, idt, n_idx, dKvH.data(), src_rows, cols),
                       ASCKIT_OK);
             sync();
             dKvF.check_guards();
@@ -634,6 +634,7 @@ TEST_F(Phase3Test, GetRowsAndSetRows) {
     }
 }
 
+#ifdef ASCKIT_WITH_GGML_ADAPTER
 TEST_F(Phase3Test, GetRowsQ8_0Planar) {
     const int64_t src_rows = 16, cols = 1024, n_idx = 5;
     const int64_t nblocks = cols / 32;
@@ -657,16 +658,17 @@ TEST_F(Phase3Test, GetRowsQ8_0Planar) {
         }
     }
 
-    ASSERT_EQ(asckit_get_rows_q8_0_planar(ctx(), dQs.data(), dSc.data(), src_rows, cols,
-                                          dI32.data(), ACL_INT32, n_idx, dDst.data()), ASCKIT_OK);
+    ASSERT_EQ(asckit_ggml_get_rows_q8_planar(ctx(), dQs.data(), dSc.data(), src_rows, cols,
+                                             dI32.data(), ACL_INT32, n_idx, dDst.data()), ASCKIT_OK);
     sync(); dDst.check_guards();
     asckit::test::expect_allclose(ref.data(), dDst.download().data(), ref.size(), 1e-4, 1e-4, "get_rows_q8_i32");
 
-    ASSERT_EQ(asckit_get_rows_q8_0_planar(ctx(), dQs.data(), dSc.data(), src_rows, cols,
-                                          dI64.data(), ACL_INT64, n_idx, dDst.data()), ASCKIT_OK);
+    ASSERT_EQ(asckit_ggml_get_rows_q8_planar(ctx(), dQs.data(), dSc.data(), src_rows, cols,
+                                             dI64.data(), ACL_INT64, n_idx, dDst.data()), ASCKIT_OK);
     sync(); dDst.check_guards();
     asckit::test::expect_allclose(ref.data(), dDst.download().data(), ref.size(), 1e-4, 1e-4, "get_rows_q8_i64");
 }
+#endif  // ASCKIT_WITH_GGML_ADAPTER
 
 TEST_F(Phase3Test, Cont4dPermutedF32AndF16) {
     // Source underlying storage shape [16, 8, 5, 2] -> permuted view [8, 16, 2, 5]
@@ -709,8 +711,8 @@ TEST_F(Phase3Test, Cont4dPermutedF32AndF16) {
         }
     }
 
-    ASSERT_EQ(asckit_cont_4d(ctx(), &tF, dDstF.data(), ACL_FLOAT), ASCKIT_OK) << asckit_ctx_get_last_error(ctx());
-    ASSERT_EQ(asckit_cont_4d(ctx(), &tH, dDstH.data(), ACL_FLOAT16), ASCKIT_OK) << asckit_ctx_get_last_error(ctx());
+    ASSERT_EQ(asckit_core_cont_4d(ctx(), &tF, dDstF.data(), ACL_FLOAT), ASCKIT_OK) << asckit_ctx_get_last_error(ctx());
+    ASSERT_EQ(asckit_core_cont_4d(ctx(), &tH, dDstH.data(), ACL_FLOAT16), ASCKIT_OK) << asckit_ctx_get_last_error(ctx());
     sync();
     dDstF.check_guards();
     dDstH.check_guards();
@@ -738,7 +740,7 @@ TEST_F(Phase3Test, SetRowsTransposedVCacheF16) {
     dDst.upload(hDstInit);
     dIdx.upload(hIdx);
 
-    ASSERT_EQ(asckit_set_rows(ctx(), ACL_FLOAT16, dSrc.data(), dIdx.data(), ACL_INT64,
+    ASSERT_EQ(asckit_core_set_rows(ctx(), ACL_FLOAT16, dSrc.data(), dIdx.data(), ACL_INT64,
                               n_idx, dDst.data(), dst_rows, 1), ASCKIT_OK);
     sync();
     dDst.check_guards();
@@ -753,7 +755,7 @@ TEST_F(Phase3Test, SetRowsTransposedVCacheF16) {
     // Also test dedicated zero-verify 2D transpose fast path!
     std::vector<aclFloat16> hZero(static_cast<size_t>(dst_rows), aclFloatToFloat16(0.0f));
     dDst.upload(hZero);
-    ASSERT_EQ(asckit_set_rows_f16_transpose_2d(ctx(), dSrc.data(), dDst.data(), T, S, 0, kv_size), ASCKIT_OK);
+    ASSERT_EQ(asckit_llm_kv_scatter_t2d_f16(ctx(), dSrc.data(), dDst.data(), T, S, 0, kv_size), ASCKIT_OK);
     sync();
     dDst.check_guards();
     got = dDst.download();
@@ -766,7 +768,7 @@ TEST_F(Phase3Test, SetRowsTransposedVCacheF16) {
 
     // Time 10 iterations of fast 2D transpose.
     for (int it = 0; it < 10; ++it) {
-        ASSERT_EQ(asckit_set_rows_f16_transpose_2d(ctx(), dSrc.data(), dDst.data(), T, S, 0, kv_size), ASCKIT_OK);
+        ASSERT_EQ(asckit_llm_kv_scatter_t2d_f16(ctx(), dSrc.data(), dDst.data(), T, S, 0, kv_size), ASCKIT_OK);
     }
     sync();
 }
@@ -839,7 +841,7 @@ TEST_F(Phase3Test, FlashAttnF16Kv) {
         asckit::test::GuardedBuffer<aclFloat16> dK(sK), dV(sK), dM(sM);
         dQ.upload(hQ); dK.upload(hK_h); dV.upload(hV_h); dM.upload(hM_h);
 
-        ASSERT_EQ(asckit_flash_attn_f16kv(
+        ASSERT_EQ(asckit_llm_flash_attn_f16kv(
                       ctx(), D, tc.N_q, tc.N_kv, tc.H_q, tc.H_kv,
                       dQ.data(), D, tc.N_q * D,
                       dK.data(), D, tc.N_kv * D,
@@ -917,7 +919,7 @@ TEST_F(Phase3Test, RmsNormRopeF32) {
         asckit::test::GuardedBuffer<int32_t> dPos(static_cast<size_t>(tc.ne2));
         dX.upload(hX); dW.upload(hW); dPos.upload(hPos);
 
-        ASSERT_EQ(asckit_rms_norm_rope_f32(ctx(), dX.data(), dW.data(), dPos.data(), dD.data(),
+        ASSERT_EQ(asckit_llm_rms_norm_rope_f32(ctx(), dX.data(), dW.data(), dPos.data(), dD.data(),
                                            D, tc.ne1, tc.ne2, eps, freq_base),
                   ASCKIT_OK) << asckit_ctx_get_last_error(ctx());
         sync();

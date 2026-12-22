@@ -604,21 +604,8 @@ extern "C" __global__ __aicore__ void asckit_k_gemv_f16_f32(asckit_gemm_params_t
     gemv_f16_generic(gA, gB, gC, M, N, K);
 }
 
-struct gemv_bhead_params_t {
-    uint64_t A;
-    uint64_t B;
-    uint64_t C;
-    uint32_t n_heads;
-    uint32_t n_kv_heads;
-    uint32_t N;
-    uint32_t K;
-    uint64_t stride_a;
-    uint64_t stride_b;
-    uint64_t stride_c;
-};
-
 template <uint32_t RN, uint32_t MAX_K>
-__aicore__ inline void gemv_f16_bhead_impl(const gemv_bhead_params_t& p) {
+__aicore__ inline void gemv_f16_bhead_impl(const asckit_gqa_gemv_params_t& p) {
     constexpr uint32_t kTileElems = RN * MAX_K;  // 8192 elems
     constexpr uint32_t kMaxR2     = 8u;
 
@@ -755,7 +742,7 @@ __aicore__ inline void gemv_f16_bhead_impl(const gemv_bhead_params_t& p) {
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1);
 }
 
-extern "C" __global__ __aicore__ void asckit_k_gemv_f16_f32_bhead(gemv_bhead_params_t p) {
+extern "C" __global__ __aicore__ void asckit_k_gemv_f16_f32_bhead(asckit_gqa_gemv_params_t p) {
     if (p.N == 0 || p.K == 0 || p.n_heads == 0 || p.n_kv_heads == 0) return;
     if (p.K <= 256u) {
         gemv_f16_bhead_impl<32, 256>(p);

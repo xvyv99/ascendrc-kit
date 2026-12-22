@@ -69,7 +69,7 @@ TEST_P(GemmF16Test, F16ToF32) {
     dB.upload(hB_h);
     dC.upload(hC_init);
 
-    ASSERT_EQ(asckit_gemm_f16(ctx(), tc.M, tc.N, tc.K,
+    ASSERT_EQ(asckit_core_gemm_f16(ctx(), tc.M, tc.N, tc.K,
                               dA.data(), tc.transA ? ASCKIT_TRANS : ASCKIT_NO_TRANS,
                               dB.data(), tc.transB ? ASCKIT_TRANS : ASCKIT_NO_TRANS,
                               dC.data(), ACL_FLOAT, tc.alpha, tc.beta),
@@ -103,7 +103,7 @@ TEST_P(GemmF16Test, F16ToF16) {
     dB.upload(hB_h);
     dC.upload(hC_init_h);
 
-    ASSERT_EQ(asckit_gemm_f16(ctx(), tc.M, tc.N, tc.K,
+    ASSERT_EQ(asckit_core_gemm_f16(ctx(), tc.M, tc.N, tc.K,
                               dA.data(), tc.transA ? ASCKIT_TRANS : ASCKIT_NO_TRANS,
                               dB.data(), tc.transB ? ASCKIT_TRANS : ASCKIT_NO_TRANS,
                               dC.data(), ACL_FLOAT16, tc.alpha, tc.beta),
@@ -135,7 +135,7 @@ TEST_F(AsckitFixture, GemmF16Batch) {
     dA.upload(hA_h);
     dB.upload(hB_h);
 
-    ASSERT_EQ(asckit_gemm_f16_batch(ctx(), batch, M, N, K,
+    ASSERT_EQ(asckit_core_gemm_f16_batch(ctx(), batch, M, N, K,
                                     dA.data(), ASCKIT_NO_TRANS,
                                     dB.data(), ASCKIT_TRANS,
                                     dC.data(), ACL_FLOAT, 1.0f, 0.0f),
@@ -177,7 +177,7 @@ TEST_F(AsckitFixture, GemmF16F32MixedFusedPrologue) {
         dB.upload(hB_h);
         dC.upload(hCi);
 
-        ASSERT_EQ(asckit_gemm_f16_f32_mixed(ctx(), tc.M, tc.N, tc.K,
+        ASSERT_EQ(asckit_core_gemm_f16_mixed(ctx(), tc.M, tc.N, tc.K,
                                             dA.data(), dB.data(),
                                             tc.transB ? ASCKIT_TRANS : ASCKIT_NO_TRANS,
                                             dC.data(), tc.alpha, tc.beta),
@@ -204,10 +204,10 @@ TEST_F(AsckitFixture, GemmBf16ToF32AndBf16) {
     dA.upload(hA_b);
     dB.upload(hB_b);
 
-    ASSERT_EQ(asckit_gemm_bf16(ctx(), M, N, K, dA.data(), ASCKIT_NO_TRANS,
+    ASSERT_EQ(asckit_core_gemm_bf16(ctx(), M, N, K, dA.data(), ASCKIT_NO_TRANS,
                                dB.data(), ASCKIT_TRANS, dCf.data(), ACL_FLOAT, 1.0f, 0.0f),
               ASCKIT_OK);
-    ASSERT_EQ(asckit_gemm_bf16(ctx(), M, N, K, dA.data(), ASCKIT_NO_TRANS,
+    ASSERT_EQ(asckit_core_gemm_bf16(ctx(), M, N, K, dA.data(), ASCKIT_NO_TRANS,
                                dB.data(), ASCKIT_TRANS, dCb.data(), ACL_BF16, 1.0f, 0.0f),
               ASCKIT_OK);
     sync();
@@ -247,11 +247,11 @@ TEST_F(AsckitFixture, GemmI8AllModesAndTransposes) {
 
         const int32_t tA = tc.transA ? ASCKIT_TRANS : ASCKIT_NO_TRANS;
         const int32_t tB = tc.transB ? ASCKIT_TRANS : ASCKIT_NO_TRANS;
-        ASSERT_EQ(asckit_gemm_i8(ctx(), tc.M, tc.N, tc.K, dA.data(), tA, dB.data(), tB,
+        ASSERT_EQ(asckit_core_gemm_i8(ctx(), tc.M, tc.N, tc.K, dA.data(), tA, dB.data(), tB,
                                  dCi.data(), ACL_INT32, 1.0f), ASCKIT_OK);
-        ASSERT_EQ(asckit_gemm_i8(ctx(), tc.M, tc.N, tc.K, dA.data(), tA, dB.data(), tB,
+        ASSERT_EQ(asckit_core_gemm_i8(ctx(), tc.M, tc.N, tc.K, dA.data(), tA, dB.data(), tB,
                                  dCf.data(), ACL_FLOAT, 1.0f), ASCKIT_OK);
-        ASSERT_EQ(asckit_gemm_i8(ctx(), tc.M, tc.N, tc.K, dA.data(), tA, dB.data(), tB,
+        ASSERT_EQ(asckit_core_gemm_i8(ctx(), tc.M, tc.N, tc.K, dA.data(), tA, dB.data(), tB,
                                  dCh.data(), ACL_FLOAT16, 0.25f), ASCKIT_OK);
         sync();
         dCi.check_guards();
@@ -295,7 +295,7 @@ TEST_F(AsckitFixture, GemvF16Decode) {
         dA.upload(hA);
         dB.upload(hB_h);
 
-        ASSERT_EQ(asckit_gemv_f16_f32(ctx(), tc.M, tc.N, tc.K, dA.data(), dB.data(), dC.data()),
+        ASSERT_EQ(asckit_core_gemv_f16(ctx(), tc.M, tc.N, tc.K, dA.data(), dB.data(), dC.data()),
                   ASCKIT_OK);
         sync();
         dC.check_guards();
@@ -305,6 +305,7 @@ TEST_F(AsckitFixture, GemvF16Decode) {
     }
 }
 
+#ifdef ASCKIT_WITH_GGML_ADAPTER
 TEST_F(AsckitFixture, PackAndGemmQ8_0PlanarDecodeAndPrefill) {
     // Tests both M<=4 decode GEMV and M>4 prefill fused dequant+Cube GEMM,
     // plus ggml block_q8_0 (34B AOS) -> planar SOA packer.
@@ -331,7 +332,7 @@ TEST_F(AsckitFixture, PackAndGemmQ8_0PlanarDecodeAndPrefill) {
         auto hQs  = asckit::test::gen_uniform_i8(sB, -127, 127, 311);
         auto hScH = asckit::test::gen_uniform_f16(sS, 0.005f, 0.05f, 321);
 
-        // Pack into ggml block_q8_0 AOS format, then roundtrip through asckit_pack_q8_0_planar.
+        // Pack into ggml block_q8_0 AOS format, then roundtrip through asckit_ggml_pack_q8_planar.
         std::vector<uint8_t> aos(sS * 34);
         for (size_t i = 0; i < sS; ++i) {
             uint16_t bits = 0;
@@ -341,7 +342,7 @@ TEST_F(AsckitFixture, PackAndGemmQ8_0PlanarDecodeAndPrefill) {
         }
         std::vector<int8_t> qs_out(sB);
         std::vector<aclFloat16> sc_out(sS);
-        ASSERT_EQ(asckit_pack_q8_0_planar(tc.N, tc.K, aos.data(), qs_out.data(), sc_out.data()),
+        ASSERT_EQ(asckit_ggml_pack_q8_planar(tc.N, tc.K, aos.data(), qs_out.data(), sc_out.data()),
                   ASCKIT_OK);
         ASSERT_EQ(qs_out, hQs);
 
@@ -364,8 +365,8 @@ TEST_F(AsckitFixture, PackAndGemmQ8_0PlanarDecodeAndPrefill) {
         dQs.upload(qs_out);
         dSc.upload(sc_out);
 
-        ASSERT_EQ(asckit_gemm_q8_0_planar(ctx(), tc.M, tc.N, tc.K,
-                                          dA.data(), dQs.data(), dSc.data(), dC.data()),
+        ASSERT_EQ(asckit_quant_gemm_q8_planar(ctx(), tc.M, tc.N, tc.K,
+                                              dA.data(), dQs.data(), dSc.data(), dC.data()),
                   ASCKIT_OK) << asckit_ctx_get_last_error(ctx());
         sync();
         dC.check_guards();
@@ -376,6 +377,7 @@ TEST_F(AsckitFixture, PackAndGemmQ8_0PlanarDecodeAndPrefill) {
         asckit::test::expect_allclose(ref.data(), ho.data(), sC, atol, rtol, tc.name);
     }
 }
+#endif  // ASCKIT_WITH_GGML_ADAPTER
 
 TEST_F(AsckitFixture, DequantQ8_0PlanarToF16) {
     // Full multi-tile + tail (256 blocks = 8192 elems per tile).
@@ -390,7 +392,7 @@ TEST_F(AsckitFixture, DequantQ8_0PlanarToF16) {
         dQs.upload(hQs);
         dSc.upload(hSc);
 
-        ASSERT_EQ(asckit_dequant_q8_0_planar_to_f16(ctx(), n_elems, dQs.data(), dSc.data(), dOut.data()),
+        ASSERT_EQ(asckit_quant_dequant_q8_planar(ctx(), n_elems, dQs.data(), dSc.data(), dOut.data()),
                   ASCKIT_OK) << asckit_ctx_get_last_error(ctx());
         sync();
         dOut.check_guards();
@@ -408,10 +410,10 @@ TEST_F(AsckitFixture, DequantQ8_0PlanarToF16) {
 TEST_F(AsckitFixture, PackF16NzLayout) {
     constexpr int64_t R = 19, C = 35;
     auto hnd = asckit::test::gen_uniform_f16(R * C, -5.0f, 5.0f, 401);
-    const size_t nz_bytes = asckit_f16_nz_bytes(R, C);
+    const size_t nz_bytes = asckit_core_f16_nz_bytes(R, C);
     ASSERT_EQ(nz_bytes, 3u * 2u * 256u * 2u);
     std::vector<aclFloat16> hnz(nz_bytes / 2);
-    ASSERT_EQ(asckit_pack_f16_nz(R, C, hnd.data(), hnz.data()), ASCKIT_OK);
+    ASSERT_EQ(asckit_core_pack_f16_nz(R, C, hnd.data(), hnz.data()), ASCKIT_OK);
 
     const uint16_t* s = reinterpret_cast<const uint16_t*>(hnd.data());
     const uint16_t* d = reinterpret_cast<const uint16_t*>(hnz.data());
@@ -435,8 +437,8 @@ TEST_F(AsckitFixture, F16Nz128Slab1024RoundtripGemvGemmGetRows) {
 
         auto hB_nd = asckit::test::gen_uniform_f16(sB, -1.0f, 1.0f, 601);
         std::vector<aclFloat16> hB_nz(sB), hB_back(sB);
-        ASSERT_EQ(asckit_pack_f16_nz128_slab1024(tc.N, tc.K, hB_nd.data(), hB_nz.data()), ASCKIT_OK);
-        ASSERT_EQ(asckit_unpack_f16_nz128_slab1024(tc.N, tc.K, hB_nz.data(), hB_back.data()), ASCKIT_OK);
+        ASSERT_EQ(asckit_core_pack_f16_nz128(tc.N, tc.K, hB_nd.data(), hB_nz.data()), ASCKIT_OK);
+        ASSERT_EQ(asckit_core_unpack_f16_nz128(tc.N, tc.K, hB_nz.data(), hB_back.data()), ASCKIT_OK);
         ASSERT_EQ(hB_back, hB_nd);
 
         std::vector<float> hB(sB);
@@ -450,7 +452,7 @@ TEST_F(AsckitFixture, F16Nz128Slab1024RoundtripGemvGemmGetRows) {
             auto ref = asckit::test::ref_gemm(hA, hB, {}, tc.M, tc.N, tc.K, false, true);
             asckit::test::GuardedBuffer<float> dA(sA), dC(sC);
             dA.upload(hA);
-            ASSERT_EQ(asckit_gemv_f16_f32_nz128(ctx(), tc.M, tc.N, tc.K, dA.data(), dB.data(), dC.data()), ASCKIT_OK);
+            ASSERT_EQ(asckit_core_gemv_f16_nz128(ctx(), tc.M, tc.N, tc.K, dA.data(), dB.data(), dC.data()), ASCKIT_OK);
             sync();
             dC.check_guards();
             asckit::test::expect_allclose(ref.data(), dC.download().data(), sC, 2e-2, 1e-2, tc.name);
@@ -462,7 +464,7 @@ TEST_F(AsckitFixture, F16Nz128Slab1024RoundtripGemvGemmGetRows) {
             asckit::test::GuardedBuffer<aclFloat16> dA(sA);
             asckit::test::GuardedBuffer<float> dC(sC);
             dA.upload(hA_h);
-            ASSERT_EQ(asckit_gemm_f16_nz128(ctx(), tc.M, tc.N, tc.K, dA.data(), dB.data(), dC.data()), ASCKIT_OK);
+            ASSERT_EQ(asckit_core_gemm_f16_nz128(ctx(), tc.M, tc.N, tc.K, dA.data(), dB.data(), dC.data()), ASCKIT_OK);
             sync();
             dC.check_guards();
             asckit::test::expect_allclose(ref.data(), dC.download().data(), sC, 2e-2, 1e-2, tc.name);
@@ -473,7 +475,7 @@ TEST_F(AsckitFixture, F16Nz128Slab1024RoundtripGemvGemmGetRows) {
             asckit::test::GuardedBuffer<int32_t> dIdx(idx.size());
             asckit::test::GuardedBuffer<float> dOut(idx.size() * tc.K);
             dIdx.upload(idx);
-            ASSERT_EQ(asckit_get_rows_f16_nz128(ctx(), dB.data(), tc.N, tc.K,
+            ASSERT_EQ(asckit_core_get_rows_f16_nz128(ctx(), dB.data(), tc.N, tc.K,
                                                 dIdx.data(), ACL_INT32, idx.size(), dOut.data()), ASCKIT_OK);
             sync();
             dOut.check_guards();
@@ -484,65 +486,6 @@ TEST_F(AsckitFixture, F16Nz128Slab1024RoundtripGemvGemmGetRows) {
                 }
             }
         }
-    }
-}
-
-TEST_F(AsckitFixture, Q8Nz128Slab1024RoundtripDequantGemv) {
-    for (const auto& tc : { GemmCase{1, 128, 1024, false, true, 1.0f, 0.0f, "q8nz_1x128x1024"},
-                            GemmCase{1, 1024, 2048, false, true, 1.0f, 0.0f, "q8nz_1x1024x2048"},
-                            GemmCase{1, 1024, 3072, false, true, 1.0f, 0.0f, "q8nz_1x1024x3072"},
-                            GemmCase{1, 3072, 1024, false, true, 1.0f, 0.0f, "q8nz_1x3072x1024"} }) {
-        const size_t n_blocks_k = static_cast<size_t>(tc.K / 32);
-        const size_t sA = static_cast<size_t>(tc.M * tc.K);
-        const size_t sB = static_cast<size_t>(tc.N * tc.K);
-        const size_t sS = static_cast<size_t>(tc.N) * n_blocks_k;
-        const size_t sC = static_cast<size_t>(tc.M * tc.N);
-
-        auto hA   = asckit::test::gen_uniform_f32(sA, -1.0f, 1.0f, 701);
-        auto hQs  = asckit::test::gen_uniform_i8(sB, -127, 127, 711);
-        auto hScH = asckit::test::gen_uniform_f16(sS, 0.005f, 0.05f, 721);
-
-        std::vector<uint8_t> aos(sS * 34), aos_back(sS * 34);
-        for (size_t i = 0; i < sS; ++i) {
-            uint16_t bits = 0;
-            std::memcpy(&bits, &hScH[i], sizeof(uint16_t));
-            std::memcpy(aos.data() + i * 34, &bits, sizeof(uint16_t));
-            std::memcpy(aos.data() + i * 34 + 2, hQs.data() + i * 32, 32);
-        }
-        std::vector<int8_t> qs_nz(sB);
-        std::vector<aclFloat16> sc_nz(sS);
-        ASSERT_EQ(asckit_pack_q8_0_nz128_slab1024(tc.N, tc.K, aos.data(), qs_nz.data(), sc_nz.data()), ASCKIT_OK);
-        ASSERT_EQ(asckit_unpack_q8_0_nz128_slab1024(tc.N, tc.K, qs_nz.data(), sc_nz.data(), aos_back.data()), ASCKIT_OK);
-        ASSERT_EQ(aos_back, aos);
-
-        std::vector<float> hB_deq(sB);
-        for (int64_t n = 0; n < tc.N; ++n) {
-            for (size_t b = 0; b < n_blocks_k; ++b) {
-                const float s = aclFloat16ToFloat(hScH[static_cast<size_t>(n) * n_blocks_k + b]);
-                for (int i = 0; i < 32; ++i) {
-                    const size_t idx = static_cast<size_t>(n * tc.K) + b * 32 + i;
-                    hB_deq[idx] = static_cast<float>(hQs[idx]) * s;
-                }
-            }
-        }
-        auto ref = asckit::test::ref_gemm(hA, hB_deq, {}, tc.M, tc.N, tc.K, false, true);
-
-        asckit::test::GuardedBuffer<float>      dA(sA), dC(sC);
-        asckit::test::GuardedBuffer<int8_t>     dQs(sB);
-        asckit::test::GuardedBuffer<aclFloat16> dSc(sS), dF16Nz(sB);
-        dA.upload(hA); dQs.upload(qs_nz); dSc.upload(sc_nz);
-
-        ASSERT_EQ(asckit_dequant_q8_0_nz128_to_f16(ctx(), static_cast<int64_t>(sB), dQs.data(), dSc.data(), dF16Nz.data()), ASCKIT_OK);
-        ASSERT_EQ(asckit_gemv_q8_0_nz128(ctx(), tc.M, tc.N, tc.K, dA.data(), dQs.data(), dSc.data(), dC.data()), ASCKIT_OK);
-        sync();
-        dF16Nz.check_guards();
-        dC.check_guards();
-        asckit::test::expect_allclose(ref.data(), dC.download().data(), sC, 8e-2, 1e-2, tc.name);
-
-        // Also cross-check dequant_q8_nz128 -> gemv_f16_f32_nz128!
-        ASSERT_EQ(asckit_gemv_f16_f32_nz128(ctx(), tc.M, tc.N, tc.K, dA.data(), dF16Nz.data(), dC.data()), ASCKIT_OK);
-        sync();
-        asckit::test::expect_allclose(ref.data(), dC.download().data(), sC, 8e-2, 1e-2, "q8_deq_f16nz");
     }
 }
 
@@ -575,7 +518,7 @@ TEST_F(AsckitFixture, GemvF16BheadGqa) {
         asckit::test::GuardedBuffer<float> dA(sA), dC(sC);
         asckit::test::GuardedBuffer<aclFloat16> dB(sB);
         dA.upload(hA); dB.upload(hB_h);
-        ASSERT_EQ(asckit_gemv_f16_f32_bhead(ctx(), tc.nh, tc.nkv, tc.N, tc.K,
+        ASSERT_EQ(asckit_llm_gemv_gqa_f16(ctx(), tc.nh, tc.nkv, tc.N, tc.K,
                                             dA.data(), tc.K,
                                             dB.data(), tc.N * tc.K,
                                             dC.data(), tc.N), ASCKIT_OK);
@@ -585,6 +528,7 @@ TEST_F(AsckitFixture, GemvF16BheadGqa) {
     }
 }
 
+#ifdef ASCKIT_WITH_GGML_ADAPTER
 TEST_F(AsckitFixture, Q8I8NzSlab1024RoundtripGemv) {
     struct QCase { int64_t M, N, K; const char* name; };
     for (const auto& tc : { QCase{1, 1024, 1024, "q8_i8nz_1x1024x1024"},
@@ -611,9 +555,9 @@ TEST_F(AsckitFixture, Q8I8NzSlab1024RoundtripGemv) {
 
         std::vector<int8_t>     qs_nz(sB);
         std::vector<aclFloat16> sc_nz(sS);
-        ASSERT_EQ(asckit_pack_q8_0_i8nz_slab1024(tc.N, tc.K, aos.data(), qs_nz.data(), sc_nz.data()), ASCKIT_OK);
+        ASSERT_EQ(asckit_ggml_pack_q8_i8nz(tc.N, tc.K, aos.data(), qs_nz.data(), sc_nz.data()), ASCKIT_OK);
         std::vector<uint8_t> aos_back(sS * 34);
-        ASSERT_EQ(asckit_unpack_q8_0_i8nz_slab1024(tc.N, tc.K, qs_nz.data(), sc_nz.data(), aos_back.data()), ASCKIT_OK);
+        ASSERT_EQ(asckit_ggml_unpack_q8_i8nz(tc.N, tc.K, qs_nz.data(), sc_nz.data(), aos_back.data()), ASCKIT_OK);
         ASSERT_EQ(aos_back, aos);
 
         std::vector<float> hB_deq(sB);
@@ -633,7 +577,7 @@ TEST_F(AsckitFixture, Q8I8NzSlab1024RoundtripGemv) {
         asckit::test::GuardedBuffer<aclFloat16> dSc(sS);
         dA.upload(hA); dQs.upload(qs_nz); dSc.upload(sc_nz);
 
-        ASSERT_EQ(asckit_gemv_q8_0_i8nz(ctx(), tc.M, tc.N, tc.K, dA.data(), dQs.data(), dSc.data(), dC.data()), ASCKIT_OK);
+        ASSERT_EQ(asckit_quant_gemv_q8_i8nz(ctx(), tc.M, tc.N, tc.K, dA.data(), dQs.data(), dSc.data(), dC.data()), ASCKIT_OK);
         sync();
         dC.check_guards();
         // Activation is quantized to Q8_0 (int8 block-32) so tolerate ~1% relative error.
@@ -650,8 +594,8 @@ TEST_F(AsckitFixture, Q8I8NzSlab1024RoundtripGemv) {
 
         // Cross-check dequant_q8_0_i8nz_to_f16 -> gemv_f16_f32_nz128.
         asckit::test::GuardedBuffer<aclFloat16> dF16Nz(sB);
-        ASSERT_EQ(asckit_dequant_q8_0_i8nz_to_f16(ctx(), static_cast<int64_t>(sB), dQs.data(), dSc.data(), dF16Nz.data()), ASCKIT_OK);
-        ASSERT_EQ(asckit_gemv_f16_f32_nz128(ctx(), tc.M, tc.N, tc.K, dA.data(), dF16Nz.data(), dC.data()), ASCKIT_OK);
+        ASSERT_EQ(asckit_quant_dequant_q8_i8nz(ctx(), static_cast<int64_t>(sB), dQs.data(), dSc.data(), dF16Nz.data()), ASCKIT_OK);
+        ASSERT_EQ(asckit_core_gemv_f16_nz128(ctx(), tc.M, tc.N, tc.K, dA.data(), dF16Nz.data(), dC.data()), ASCKIT_OK);
         sync();
         dF16Nz.check_guards();
         asckit::test::expect_allclose(ref.data(), dC.download().data(), sC, 8e-2, 1e-2, "q8_i8nz_deq_f16nz");
@@ -690,9 +634,9 @@ TEST_F(AsckitFixture, Q4I4NzSlab1024RoundtripGemv) {
 
         std::vector<uint8_t>    qs_nz(sB / 2);
         std::vector<aclFloat16> sc_nz(sS);
-        ASSERT_EQ(asckit_pack_q4_0_i4nz_slab1024(tc.N, tc.K, aos.data(), qs_nz.data(), sc_nz.data()), ASCKIT_OK);
+        ASSERT_EQ(asckit_ggml_pack_q4_i4nz(tc.N, tc.K, aos.data(), qs_nz.data(), sc_nz.data()), ASCKIT_OK);
         std::vector<uint8_t> aos_back(sS * 18);
-        ASSERT_EQ(asckit_unpack_q4_0_i4nz_slab1024(tc.N, tc.K, qs_nz.data(), sc_nz.data(), aos_back.data()), ASCKIT_OK);
+        ASSERT_EQ(asckit_ggml_unpack_q4_i4nz(tc.N, tc.K, qs_nz.data(), sc_nz.data(), aos_back.data()), ASCKIT_OK);
         ASSERT_EQ(aos_back, aos);
 
         std::vector<float> hB_deq(sB);
@@ -712,7 +656,7 @@ TEST_F(AsckitFixture, Q4I4NzSlab1024RoundtripGemv) {
         asckit::test::GuardedBuffer<aclFloat16> dSc(sS);
         dA.upload(hA); dQs.upload(qs_nz); dSc.upload(sc_nz);
 
-        ASSERT_EQ(asckit_gemv_q4_0_i4nz(ctx(), 1, tc.N, tc.K, dA.data(), dQs.data(), dSc.data(), dC.data()), ASCKIT_OK);
+        ASSERT_EQ(asckit_quant_gemv_q4_i4nz(ctx(), 1, tc.N, tc.K, dA.data(), dQs.data(), dSc.data(), dC.data()), ASCKIT_OK);
         sync();
         dC.check_guards();
         auto got = dC.download();
@@ -728,8 +672,8 @@ TEST_F(AsckitFixture, Q4I4NzSlab1024RoundtripGemv) {
 
         // Cross-check dequant_q4_0_i4nz_to_f16 -> gemv_f16_f32_nz128.
         asckit::test::GuardedBuffer<aclFloat16> dF16Nz(sB);
-        ASSERT_EQ(asckit_dequant_q4_0_i4nz_to_f16(ctx(), static_cast<int64_t>(sB), dQs.data(), dSc.data(), dF16Nz.data()), ASCKIT_OK);
-        ASSERT_EQ(asckit_gemv_f16_f32_nz128(ctx(), 1, tc.N, tc.K, dA.data(), dF16Nz.data(), dC.data()), ASCKIT_OK);
+        ASSERT_EQ(asckit_quant_dequant_q4_i4nz(ctx(), static_cast<int64_t>(sB), dQs.data(), dSc.data(), dF16Nz.data()), ASCKIT_OK);
+        ASSERT_EQ(asckit_core_gemv_f16_nz128(ctx(), 1, tc.N, tc.K, dA.data(), dF16Nz.data(), dC.data()), ASCKIT_OK);
         sync();
         dF16Nz.check_guards();
         asckit::test::expect_allclose(ref.data(), dC.download().data(), sC, 8e-2, 1e-2, "q4_i4nz_deq_f16nz");
@@ -776,14 +720,14 @@ TEST_F(AsckitFixture, FusedQ4AndQ8PrefillGemmAndMultiGemv) {
         }
         std::vector<uint8_t> qs_nz(sB / 2);
         std::vector<aclFloat16> sc_nz(sS);
-        ASSERT_EQ(asckit_pack_q4_0_i4nz_slab1024(tc.N, tc.K, aos.data(), qs_nz.data(), sc_nz.data()), ASCKIT_OK);
+        ASSERT_EQ(asckit_ggml_pack_q4_i4nz(tc.N, tc.K, aos.data(), qs_nz.data(), sc_nz.data()), ASCKIT_OK);
 
         auto ref = asckit::test::ref_gemm(hA, hB_deq, {}, tc.M, tc.N, tc.K, false, true);
         asckit::test::GuardedBuffer<aclFloat16> dA(sA), dSc(sS);
         asckit::test::GuardedBuffer<uint8_t> dQs(sB / 2);
         asckit::test::GuardedBuffer<float> dC(sC);
         dA.upload(hAh); dQs.upload(qs_nz); dSc.upload(sc_nz);
-        ASSERT_EQ(asckit_gemm_q4_0_i4nz_f16(ctx(), tc.M, tc.N, tc.K, dA.data(), dQs.data(), dSc.data(), dC.data()), ASCKIT_OK);
+        ASSERT_EQ(asckit_quant_gemm_q4_i4nz_f16(ctx(), tc.M, tc.N, tc.K, dA.data(), dQs.data(), dSc.data(), dC.data()), ASCKIT_OK);
         sync();
         dC.check_guards();
         asckit::test::expect_allclose(ref.data(), dC.download().data(), sC, 8e-2, 1e-2, tc.name);
@@ -812,13 +756,13 @@ TEST_F(AsckitFixture, FusedQ4AndQ8PrefillGemmAndMultiGemv) {
         }
         std::vector<int8_t> qs_nz(sB);
         std::vector<aclFloat16> sc_nz(sS);
-        ASSERT_EQ(asckit_pack_q8_0_i8nz_slab1024(N, K, aos.data(), qs_nz.data(), sc_nz.data()), ASCKIT_OK);
+        ASSERT_EQ(asckit_ggml_pack_q8_i8nz(N, K, aos.data(), qs_nz.data(), sc_nz.data()), ASCKIT_OK);
         auto ref = asckit::test::ref_gemm(hA, hB_deq, {}, M, N, K, false, true);
         asckit::test::GuardedBuffer<aclFloat16> dA(sA), dSc(sS);
         asckit::test::GuardedBuffer<int8_t> dQs(sB);
         asckit::test::GuardedBuffer<float> dC(sC);
         dA.upload(hAh); dQs.upload(qs_nz); dSc.upload(sc_nz);
-        ASSERT_EQ(asckit_gemm_q8_0_i8nz_f16(ctx(), M, N, K, dA.data(), dQs.data(), dSc.data(), dC.data()), ASCKIT_OK);
+        ASSERT_EQ(asckit_quant_gemm_q8_i8nz_f16(ctx(), M, N, K, dA.data(), dQs.data(), dSc.data(), dC.data()), ASCKIT_OK);
         sync();
         dC.check_guards();
         asckit::test::expect_allclose(ref.data(), dC.download().data(), sC, 8e-2, 1e-2, "q8_f16_256x512x2048");
@@ -861,15 +805,15 @@ TEST_F(AsckitFixture, FusedQ4AndQ8PrefillGemmAndMultiGemv) {
             }
             std::vector<uint8_t> qs_nz(sB / 2);
             std::vector<aclFloat16> sc_nz(sS);
-            ASSERT_EQ(asckit_pack_q4_0_i4nz_slab1024(Ns[m], K, aos.data(), qs_nz.data(), sc_nz.data()), ASCKIT_OK);
+            ASSERT_EQ(asckit_ggml_pack_q4_i4nz(Ns[m], K, aos.data(), qs_nz.data(), sc_nz.data()), ASCKIT_OK);
             dQs[m]->upload(qs_nz);
             dSc[m]->upload(sc_nz);
             qs_p[m] = dQs[m]->data();
             sc_p[m] = dSc[m]->data();
             c_p[m]  = dCs[m]->data();
-            ASSERT_EQ(asckit_gemv_q4_0_i4nz(ctx(), 1, Ns[m], K, dA.data(), qs_p[m], sc_p[m], dCref[m]->data()), ASCKIT_OK);
+            ASSERT_EQ(asckit_quant_gemv_q4_i4nz(ctx(), 1, Ns[m], K, dA.data(), qs_p[m], sc_p[m], dCref[m]->data()), ASCKIT_OK);
         }
-        ASSERT_EQ(asckit_gemv_q4_0_i4nz_multi(ctx(), K, dA.data(), 3, Ns, qs_p, sc_p, c_p), ASCKIT_OK);
+        ASSERT_EQ(asckit_quant_gemv_q4_i4nz_multi(ctx(), K, dA.data(), 3, Ns, qs_p, sc_p, c_p), ASCKIT_OK);
         sync();
         for (int m = 0; m < 3; ++m) {
             dCs[m]->check_guards();
@@ -878,3 +822,4 @@ TEST_F(AsckitFixture, FusedQ4AndQ8PrefillGemmAndMultiGemv) {
         }
     }
 }
+#endif  // ASCKIT_WITH_GGML_ADAPTER

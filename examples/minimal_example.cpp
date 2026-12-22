@@ -16,8 +16,8 @@ int main() {
     asckit::DeviceBuffer<float>      d_out(n);
 
     aclrtMemcpy(d_f32.data(), d_f32.bytes(), host_in.data(), d_f32.bytes(), ACL_MEMCPY_HOST_TO_DEVICE);
-    asckit::check(asckit_cast(ctx.get(), d_f32.data(), ACL_FLOAT, d_f16.data(), ACL_FLOAT16, n), ctx.get());
-    asckit::check(asckit_cast(ctx.get(), d_f16.data(), ACL_FLOAT16, d_out.data(), ACL_FLOAT, n), ctx.get());
+    asckit::check(asckit_core_cast(ctx.get(), d_f32.data(), ACL_FLOAT, d_f16.data(), ACL_FLOAT16, n), ctx.get());
+    asckit::check(asckit_core_cast(ctx.get(), d_f16.data(), ACL_FLOAT16, d_out.data(), ACL_FLOAT, n), ctx.get());
     ctx.sync();
 
     std::vector<float> host_out(n);

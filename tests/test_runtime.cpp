@@ -57,16 +57,16 @@ TEST(RuntimeTest, ContextExternalStreamAndCallerOwnedAcl) {
 TEST(RuntimeTest, InvalidArgsReturnStructuredErrors) {
     EXPECT_EQ(asckit_ctx_create(nullptr, nullptr), ASCKIT_ERR_INVALID_ARG);
     EXPECT_EQ(asckit_ctx_sync(nullptr), ASCKIT_ERR_INVALID_ARG);
-    EXPECT_EQ(asckit_cast(nullptr, nullptr, ACL_FLOAT, nullptr, ACL_FLOAT16, 16),
+    EXPECT_EQ(asckit_core_cast(nullptr, nullptr, ACL_FLOAT, nullptr, ACL_FLOAT16, 16),
               ASCKIT_ERR_INVALID_ARG);
 
     asckit_ctx_t ctx = asckit::test::AsckitEnv::ctx();
-    EXPECT_EQ(asckit_cast(ctx, nullptr, ACL_FLOAT, nullptr, ACL_FLOAT16, 16),
+    EXPECT_EQ(asckit_core_cast(ctx, nullptr, ACL_FLOAT, nullptr, ACL_FLOAT16, 16),
               ASCKIT_ERR_INVALID_ARG);
     EXPECT_NE(asckit_ctx_get_last_error(ctx)[0], '\0');
 
     uint8_t dummy = 0;
-    EXPECT_EQ(asckit_cast(ctx, &dummy, ACL_INT8, &dummy, ACL_INT32, 16),
+    EXPECT_EQ(asckit_core_cast(ctx, &dummy, ACL_INT8, &dummy, ACL_INT32, 16),
               ASCKIT_ERR_UNSUPPORTED);
     EXPECT_NE(asckit_ctx_get_last_error(ctx)[0], '\0');
 }

@@ -57,20 +57,20 @@ int main(int argc, char** argv) {
         asckit::DeviceBuffer<int32_t>    dCi32(static_cast<size_t>(s.M * s.N));
 
         auto r1 = asckit::bench::run_bench(ctx.get(), [&]() {
-            return asckit_gemm_f16(ctx.get(), s.M, s.N, s.K, dA.data(), ASCKIT_NO_TRANS,
-                                   dB.data(), ASCKIT_TRANS, dCf16.data(), ACL_FLOAT16, 1.0f, 0.0f);
+            return asckit_core_gemm_f16(ctx.get(), s.M, s.N, s.K, dA.data(), ASCKIT_NO_TRANS,
+                                        dB.data(), ASCKIT_TRANS, dCf16.data(), ACL_FLOAT16, 1.0f, 0.0f);
         }, 3, 15);
         print_compute_row("gemm_f16_f16_NT", s.M, s.N, s.K, kPeakFp16Tflops, "TFLOPS", r1, csv);
 
         auto r2 = asckit::bench::run_bench(ctx.get(), [&]() {
-            return asckit_gemm_f16(ctx.get(), s.M, s.N, s.K, dA.data(), ASCKIT_NO_TRANS,
-                                   dB.data(), ASCKIT_TRANS, dCf32.data(), ACL_FLOAT, 1.0f, 0.0f);
+            return asckit_core_gemm_f16(ctx.get(), s.M, s.N, s.K, dA.data(), ASCKIT_NO_TRANS,
+                                        dB.data(), ASCKIT_TRANS, dCf32.data(), ACL_FLOAT, 1.0f, 0.0f);
         }, 3, 15);
         print_compute_row("gemm_f16_f32_NT", s.M, s.N, s.K, kPeakFp16Tflops, "TFLOPS", r2, csv);
 
         auto r3 = asckit::bench::run_bench(ctx.get(), [&]() {
-            return asckit_gemm_i8(ctx.get(), s.M, s.N, s.K, dAi8.data(), ASCKIT_NO_TRANS,
-                                  dBi8.data(), ASCKIT_TRANS, dCi32.data(), ACL_INT32, 1.0f);
+            return asckit_core_gemm_i8(ctx.get(), s.M, s.N, s.K, dAi8.data(), ASCKIT_NO_TRANS,
+                                       dBi8.data(), ASCKIT_TRANS, dCi32.data(), ACL_INT32, 1.0f);
         }, 3, 10);
         print_compute_row("gemm_i8_i32_NT", s.M, s.N, s.K, kPeakI8Tops, "TOPS", r3, csv);
 
@@ -79,7 +79,7 @@ int main(int argc, char** argv) {
             asckit::DeviceBuffer<int8_t>     dQs(static_cast<size_t>(s.N * s.K));
             asckit::DeviceBuffer<aclFloat16> dSc(static_cast<size_t>(s.N * (s.K / 32)));
             auto rq8 = asckit::bench::run_bench(ctx.get(), [&]() {
-                return asckit_gemm_q8_0_planar(ctx.get(), s.M, s.N, s.K, dAf32.data(), dQs.data(), dSc.data(), dCf32.data());
+                return asckit_quant_gemm_q8_planar(ctx.get(), s.M, s.N, s.K, dAf32.data(), dQs.data(), dSc.data(), dCf32.data());
             }, 2, 6);
             print_compute_row("gemm_q8_f32_NT", s.M, s.N, s.K, kPeakFp16Tflops, "TFLOPS", rq8, csv);
         }
@@ -98,13 +98,13 @@ int main(int argc, char** argv) {
         asckit::DeviceBuffer<float>      dC(static_cast<size_t>(s.M * s.N));
 
         auto rf = asckit::bench::run_bench(ctx.get(), [&]() {
-            return asckit_gemv_f16_f32(ctx.get(), s.M, s.N, s.K, dA.data(), dBf16.data(), dC.data());
+            return asckit_core_gemv_f16(ctx.get(), s.M, s.N, s.K, dA.data(), dBf16.data(), dC.data());
         }, 3, 15);
         asckit::bench::print_bw_row("gemv_f16_decode", s.N * s.K,
                                     static_cast<double>(s.N * s.K * 2), rf, csv);
 
         auto rq = asckit::bench::run_bench(ctx.get(), [&]() {
-            return asckit_gemm_q8_0_planar(ctx.get(), s.M, s.N, s.K, dA.data(), dQs.data(), dSc.data(), dC.data());
+            return asckit_quant_gemm_q8_planar(ctx.get(), s.M, s.N, s.K, dA.data(), dQs.data(), dSc.data(), dC.data());
         }, 3, 15);
         asckit::bench::print_bw_row("gemv_q8_decode", s.N * s.K,
                                     static_cast<double>(s.N * s.K + s.N * (s.K / 32) * 2), rq, csv);

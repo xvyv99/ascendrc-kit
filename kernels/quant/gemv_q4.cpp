@@ -1,55 +1,8 @@
 #include "kernel_operator.h"
 #include "abi_params.h"
+#include "quant_vec.h"
 
 namespace {
-
-// 4x-unrolled single-pass fused Q4 nibble unpack via dav-m300 vector intrinsics:
-//   Reads packed pS ONCE, hoists 0x0F0F mask in a vector register, writes lo (even) and hi (odd)
-//   uint16 streams with ZERO mem_bar, ZERO PipeBarrier, and ZERO 32 KB mask tensor!
-template <uint16_t NUM_GROUPS_OF_4>
-__aicore__ inline void unpack_q4_u16_fused4(
-    const AscendC::LocalTensor<uint16_t>& ubLo,
-    const AscendC::LocalTensor<uint16_t>& ubHi,
-    const AscendC::LocalTensor<uint16_t>& ubSrc,
-    const AscendC::LocalTensor<uint16_t>& ubMask128) {
-    __ubuf__ uint16_t* pLo = (__ubuf__ uint16_t*)ubLo.GetPhyAddr();
-    __ubuf__ uint16_t* pHi = (__ubuf__ uint16_t*)ubHi.GetPhyAddr();
-    __ubuf__ uint16_t* pS  = (__ubuf__ uint16_t*)ubSrc.GetPhyAddr();
-    __ubuf__ uint16_t* pM  = (__ubuf__ uint16_t*)ubMask128.GetPhyAddr();
-    __VEC_SCOPE__ {
-        vector_u16 vM, s0, s1, s2, s3, l0, l1, l2, l3, h0, h1, h2, h3;
-        uint32_t sreg = 128u;
-        vector_bool preg = plt_b16(sreg, POST_UPDATE);
-        vlds(vM, pM, 0, NORM);
-        for (uint16_t j = 0; j < NUM_GROUPS_OF_4; ++j) {
-            const uint32_t r = static_cast<uint32_t>(j) * 512u;
-            vlds(s0, pS, r,         NORM);
-            vlds(s1, pS, r + 128u,  NORM);
-            vlds(s2, pS, r + 256u,  NORM);
-            vlds(s3, pS, r + 384u,  NORM);
-            vand(l0, s0, vM, preg, MODE_ZEROING);
-            vand(l1, s1, vM, preg, MODE_ZEROING);
-            vand(l2, s2, vM, preg, MODE_ZEROING);
-            vand(l3, s3, vM, preg, MODE_ZEROING);
-            vshrs(h0, s0, (int16_t)4, preg, MODE_ZEROING);
-            vshrs(h1, s1, (int16_t)4, preg, MODE_ZEROING);
-            vshrs(h2, s2, (int16_t)4, preg, MODE_ZEROING);
-            vshrs(h3, s3, (int16_t)4, preg, MODE_ZEROING);
-            vand(h0, h0, vM, preg, MODE_ZEROING);
-            vand(h1, h1, vM, preg, MODE_ZEROING);
-            vand(h2, h2, vM, preg, MODE_ZEROING);
-            vand(h3, h3, vM, preg, MODE_ZEROING);
-            vsts(l0, pLo, r,        NORM_B16, preg);
-            vsts(l1, pLo, r + 128u, NORM_B16, preg);
-            vsts(l2, pLo, r + 256u, NORM_B16, preg);
-            vsts(l3, pLo, r + 384u, NORM_B16, preg);
-            vsts(h0, pHi, r,        NORM_B16, preg);
-            vsts(h1, pHi, r + 128u, NORM_B16, preg);
-            vsts(h2, pHi, r + 256u, NORM_B16, preg);
-            vsts(h3, pHi, r + 384u, NORM_B16, preg);
-        }
-    }
-}
 
 // Shared 4-engine overlapped Q4_0 i4nz-slab1024 -> int8 C0=32 GEMV for 1..4 matrices sharing A[0..K-1].
 // Quantizes A into L1 ONCE and streams all weight matrices back-to-back in ONE kernel launch!
@@ -264,7 +217,7 @@ __aicore__ inline void gemv_q4_i4nz_multi_impl(const asckit_q4_multi_params_t& m
             }
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
-            unpack_q4_u16_fused4<32u>(ubLo_u16, ubHi_u16, ubP_0, ubMask);
+            asckit::quant_vec::unpack_q4_u16_fused4<32u>(ubLo_u16, ubHi_u16, ubP_0, ubMask);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE3>(EVENT_ID0);
@@ -354,7 +307,7 @@ __aicore__ inline void gemv_q4_i4nz_multi_impl(const asckit_q4_multi_params_t& m
 
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(nev);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
-                unpack_q4_u16_fused4<32u>(ubLo_u16, ubHi_u16, p_nxt, ubMask);
+                asckit::quant_vec::unpack_q4_u16_fused4<32u>(ubLo_u16, ubHi_u16, p_nxt, ubMask);
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE3>(nev);
@@ -447,57 +400,21 @@ __aicore__ inline void gemv_q4_i4nz_multi_impl(const asckit_q4_multi_params_t& m
     AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID1);
 }
 
-extern "C" __global__ __aicore__ void asckit_k_gemv_q4_0_i4nz(asckit_q8_gemm_params_t p) {
+extern "C" __global__ __aicore__ void asckit_k_gemv_q4_0_i4nz(asckit_quant_gemm_params_t p) {
     if (p.M != 1u) return;
     asckit_q4_multi_params_t mp{};
-    mp.A_f32   = p.A_f32;
-    mp.B_qs[0] = p.B_qs_i8;
-    mp.B_sc[0] = p.B_scales_f16;
-    mp.C_f32[0]= p.C_f32;
-    mp.N[0]    = p.N;
-    mp.K       = p.K;
-    mp.n_mats  = 1u;
+    mp.A_f32    = p.A;
+    mp.B_qs[0]  = p.B_qs;
+    mp.B_sc[0]  = p.B_scales;
+    mp.C_f32[0] = p.C;
+    mp.N[0]     = p.N;
+    mp.K        = p.K;
+    mp.n_mats   = 1u;
     gemv_q4_i4nz_multi_impl(mp);
 }
 
 extern "C" __global__ __aicore__ void asckit_k_gemv_q4_0_i4nz_multi(asckit_q4_multi_params_t p) {
     gemv_q4_i4nz_multi_impl(p);
-}
-
-// 4x-unrolled full-width 256B split: [128, 32] -> [2, 128, 16] half/uint16 via dav-m300 vsldb(blkStride=2)!
-// 8x fewer instructions than Adds(mask=16), ZERO PipeBarrier, writes 4 KB contiguous for full-speed MTE3!
-__aicore__ inline void split_128x32_to_2x128x16_u16(
-    const AscendC::LocalTensor<uint16_t>& ubDstLo,
-    const AscendC::LocalTensor<uint16_t>& ubDstHi,
-    const AscendC::LocalTensor<uint16_t>& ubSrc) {
-    __ubuf__ uint16_t* pLo = (__ubuf__ uint16_t*)ubDstLo.GetPhyAddr();
-    __ubuf__ uint16_t* pHi = (__ubuf__ uint16_t*)ubDstHi.GetPhyAddr();
-    __ubuf__ uint16_t* pS  = (__ubuf__ uint16_t*)ubSrc.GetPhyAddr();
-    __VEC_SCOPE__ {
-        vector_u16 l0, l1, l2, l3, h0, h1, h2, h3;
-        vector_bool preg = pset_b16(PAT_ALL);
-        uint32_t sc = (2u << 16);
-        for (uint16_t j = 0; j < 4u; ++j) {
-            const uint32_t os = static_cast<uint32_t>(j) * 1024u;
-            const uint32_t od = static_cast<uint32_t>(j) * 512u;
-            vsldb(l0, pS + os,         sc, preg);
-            vsldb(l1, pS + os + 256u,  sc, preg);
-            vsldb(l2, pS + os + 512u,  sc, preg);
-            vsldb(l3, pS + os + 768u,  sc, preg);
-            vsldb(h0, pS + os + 16u,   sc, preg);
-            vsldb(h1, pS + os + 272u,  sc, preg);
-            vsldb(h2, pS + os + 528u,  sc, preg);
-            vsldb(h3, pS + os + 784u,  sc, preg);
-            vsts(l0, pLo, od,         NORM_B16, preg);
-            vsts(l1, pLo, od + 128u,  NORM_B16, preg);
-            vsts(l2, pLo, od + 256u,  NORM_B16, preg);
-            vsts(l3, pLo, od + 384u,  NORM_B16, preg);
-            vsts(h0, pHi, od,         NORM_B16, preg);
-            vsts(h1, pHi, od + 128u,  NORM_B16, preg);
-            vsts(h2, pHi, od + 256u,  NORM_B16, preg);
-            vsts(h3, pHi, od + 384u,  NORM_B16, preg);
-        }
-    }
 }
 
 // Triple-buffered (MTE2 || V || MTE3) pure-vector dequant: Q4_0 i4nz-slab1024 -> FP16 NZ128-slab1024!
@@ -568,7 +485,7 @@ extern "C" __global__ __aicore__ void asckit_k_dequant_q4_0_i4nz_to_f16(
             auto lDst = qDst.AllocTensor<half>();
             auto lDst_u16 = lDst.template ReinterpretCast<uint16_t>();
 
-            unpack_q4_u16_fused4<8u>(ubLo_u16, ubHi_u16, lQs, ubMask);
+            asckit::quant_vec::unpack_q4_u16_fused4<8u>(ubLo_u16, ubHi_u16, lQs, ubMask);
             qQs.FreeTensor(lQs);
             AscendC::PipeBarrier<PIPE_V>();
 
@@ -582,7 +499,7 @@ extern "C" __global__ __aicore__ void asckit_k_dequant_q4_0_i4nz_to_f16(
             AscendC::PipeBarrier<PIPE_V>();
             for (uint32_t bp = 0u; bp < kPairs; ++bp) {
                 const uint32_t dst_o = (2u * bp) * 4096u;
-                split_128x32_to_2x128x16_u16(lDst_u16[dst_o], lDst_u16[dst_o + 2048u], ubTmp_u16[bp * 4096u]);
+                asckit::quant_vec::split_128x32_to_2x128x16_u16(lDst_u16[dst_o], lDst_u16[dst_o + 2048u], ubTmp_u16[bp * 4096u]);
             }
             AscendC::PipeBarrier<PIPE_V>();
 
@@ -597,7 +514,7 @@ extern "C" __global__ __aicore__ void asckit_k_dequant_q4_0_i4nz_to_f16(
             AscendC::PipeBarrier<PIPE_V>();
             for (uint32_t bp = 0u; bp < kPairs; ++bp) {
                 const uint32_t dst_o = (2u * bp + 1u) * 4096u;
-                split_128x32_to_2x128x16_u16(lDst_u16[dst_o], lDst_u16[dst_o + 2048u], ubTmp_u16[bp * 4096u]);
+                asckit::quant_vec::split_128x32_to_2x128x16_u16(lDst_u16[dst_o], lDst_u16[dst_o + 2048u], ubTmp_u16[bp * 4096u]);
             }
 
             qDst.EnQue(lDst);

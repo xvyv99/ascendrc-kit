@@ -486,232 +486,12 @@ __aicore__ inline void dequant_q8_row_to_f32(
 
 }  // namespace
 
-extern "C" __global__ __aicore__ void asckit_k_gemv_q8_0_nz128(asckit_q8_gemm_params_t p) {
-    const uint32_t M = p.M, N = p.N, K = p.K;
-    if (M == 0 || N == 0 || K == 0) return;
-
-    // Fully overlapped 4-stage pipeline with kChunkB=8 (32KB qs bursts, half the loop overhead!):
-    //   MTE2 (1D 32KB qs + 2KB sc) || V (Cast + Brcb + Mul) || MTE3 (1-shot 64KB UB->L1) || MTE1+M (Mmad)
-    // Aliases prologue A buffers into ubF16_0 and epilogue ubC into ubSc16 -> 228KB <= 248KB UB!
-    constexpr uint32_t BM         = 16;
-    constexpr uint32_t BN         = 128;
-    constexpr uint32_t BK         = 128;
-    constexpr uint32_t kSlab      = 1024;
-    constexpr uint32_t kChunkB    = 8;                        // 8 Q8_0 b-groups = 256 K elems
-    constexpr uint32_t kChunkK    = kChunkB * 32u;            // 256
-    constexpr uint32_t kChunkKB   = kChunkK / 16u;            // 16
-    constexpr uint32_t kChunkSc   = kChunkB * BN;             // 1024 scales
-    constexpr uint32_t kChunkElem = kChunkB * 2u * BN * 16u;  // 32768 elems (32KB qs -> 64KB f16)
-    constexpr uint32_t kPerChunk  = kChunkK / BK;             // 2
-    constexpr uint16_t nB         = BN / 16;                  // 8
-    constexpr uint16_t kB         = BK / 16;                  // 8
-
-    const uint32_t nTiles      = N / BN;
-    const uint32_t nSlabs      = K / kSlab;
-    const uint32_t nChunksSlab = kSlab / kChunkK;             // 4
-    const uint32_t nChunksTile = nSlabs * nChunksSlab;
-    const uint32_t total_steps = nTiles * nChunksTile;
-    const uint32_t n_blocks_k  = K / 32u;
-
-    AscendC::GlobalTensor<float>  gA, gC;
-    AscendC::GlobalTensor<int8_t> gQs;
-    AscendC::GlobalTensor<half>   gSc;
-    gA.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.A_f32)), static_cast<uint64_t>(M) * K);
-    gQs.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(static_cast<uintptr_t>(p.B_qs_i8)), static_cast<uint64_t>(N) * K);
-    gSc.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(static_cast<uintptr_t>(p.B_scales_f16)), static_cast<uint64_t>(N) * n_blocks_k);
-    gC.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.C_f32)), static_cast<uint64_t>(M) * N);
-
-    AscendC::TPipe pipe;
-    AscendC::TBuf<AscendC::TPosition::A1>  bufA1;
-    AscendC::TBuf<AscendC::TPosition::B1>  bufB1;
-    AscendC::TQue<AscendC::QuePosition::A2, 2> qA2;
-    AscendC::TQue<AscendC::QuePosition::B2, 2> qB2;
-    AscendC::TBuf<AscendC::TPosition::CO1> bufC;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> bQs, bScH, bBF16, bSc16;
-
-    // L1: 128KB(A1) + 128KB(B1[2]) = 256KB <= 1MB.
-    // L0: 8KB(A2[2]) + 64KB(B2[2]) + 16KB(CO1[2]) <= limits.
-    // UB: 64(qs[2]) + 4(sc[2]) + 128(f16[2]) + 32(sc16) = 228KB <= 248KB.
-    pipe.InitBuffer(bufA1, BM * 4096u * sizeof(half));
-    pipe.InitBuffer(bufB1, 2 * kChunkElem * sizeof(half));
-    pipe.InitBuffer(qA2,   2, BM * BK * sizeof(half));
-    pipe.InitBuffer(qB2,   2, BK * BN * sizeof(half));
-    pipe.InitBuffer(bufC,  2 * BM * BN * sizeof(float));
-
-    pipe.InitBuffer(bQs,   2 * kChunkElem * sizeof(int8_t));
-    pipe.InitBuffer(bScH,  2 * kChunkSc * sizeof(half));
-    pipe.InitBuffer(bBF16, 2 * kChunkElem * sizeof(half));
-    pipe.InitBuffer(bSc16, kChunkSc * 16u * sizeof(half));
-
-    auto a1       = bufA1.Get<half>();
-    auto b1_all   = bufB1.Get<half>();
-    auto b1_0     = b1_all[0];
-    auto b1_1     = b1_all[kChunkElem];
-    auto c_all    = bufC.Get<float>();
-    auto c_0      = c_all[0];
-    auto c_1      = c_all[BM * BN];
-    auto ubQsAll  = bQs.Get<int8_t>();
-    auto ubQs_0   = ubQsAll[0];
-    auto ubQs_1   = ubQsAll[kChunkElem];
-    auto ubScHAll = bScH.Get<half>();
-    auto ubScH_0  = ubScHAll[0];
-    auto ubScH_1  = ubScHAll[kChunkSc];
-    auto ubF16All = bBF16.Get<half>();
-    auto ubF16_0  = ubF16All[0];
-    auto ubF16_1  = ubF16All[kChunkElem];
-    auto ubSc16   = bSc16.Get<half>();
-
-    // Alias prologue A buffers into ubF16_0 (64KB) and epilogue ubC into ubSc16 (32KB).
-    auto ubAF32 = ubF16_0.template ReinterpretCast<float>();
-    auto ubAF16 = ubF16_1[0];
-    auto ubANz  = ubF16_1[BM * BK];
-    auto ubC    = ubSc16.template ReinterpretCast<float>();
-
-    // Prologue: pack A_f32[M, K] -> L1 NZ half once (rows M..15 zeroed).
-    const uint32_t kTotalTiles = K / BK;
-    for (uint32_t kt = 0; kt < kTotalTiles; ++kt) {
-        const uint32_t k0 = kt * BK;
-        AscendC::Duplicate(ubAF32, 0.0f, BM * BK);
-        AscendC::PipeBarrier<PIPE_ALL>();
-        for (uint32_t m = 0; m < M; ++m) {
-            AscendC::DataCopy(ubAF32[m * BK], gA[static_cast<uint64_t>(m) * K + k0], BK);
-        }
-        AscendC::PipeBarrier<PIPE_ALL>();
-        AscendC::Cast(ubAF16, ubAF32, AscendC::RoundMode::CAST_NONE, BM * BK);
-        AscendC::PipeBarrier<PIPE_ALL>();
-        for (uint32_t kb = 0; kb < kB; ++kb) {
-            AscendC::DataCopyParams cp(BM, 1, kB - 1, 0);
-            AscendC::DataCopy(ubANz[kb * BM * 16], ubAF16[kb * 16], cp);
-        }
-        AscendC::PipeBarrier<PIPE_ALL>();
-        AscendC::DataCopy(a1[kt * BM * BK], ubANz, BM * BK);
-        AscendC::PipeBarrier<PIPE_ALL>();
-    }
-
-    const AscendC::BrcbRepeatParams brcb_p(1, 8);
-    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
-    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
-    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
-    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1);
-    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE3>(EVENT_ID0);
-    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE3>(EVENT_ID1);
-    AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
-    AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID1);
-
-    // Prefetch step 0 (100% linear 1D 16KB qs + 1KB sc).
-    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
-    AscendC::DataCopy(ubQs_0,  gQs[0], kChunkElem);
-    AscendC::DataCopy(ubScH_0, gSc[0], kChunkSc);
-    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-
-    for (uint32_t step = 0; step < total_steps; ++step) {
-        if (step + 1u < total_steps) {
-            const uint32_t nstep = step + 1u;
-            const uint32_t nsl   = nstep & 1u;
-            const event_t  nev   = nsl ? EVENT_ID1 : EVENT_ID0;
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(nev);
-            AscendC::DataCopy(nsl ? ubQs_1  : ubQs_0,  gQs[static_cast<uint64_t>(nstep) * kChunkElem], kChunkElem);
-            AscendC::DataCopy(nsl ? ubScH_1 : ubScH_0, gSc[static_cast<uint64_t>(nstep) * kChunkSc],   kChunkSc);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(nev);
-        }
-
-        const uint32_t nt  = step / nChunksTile;
-        const uint32_t ct  = step % nChunksTile;
-        const uint32_t cur = step & 1u;
-        const event_t  bev = cur ? EVENT_ID1 : EVENT_ID0;
-
-        auto lQs    = cur ? ubQs_1  : ubQs_0;
-        auto lSc    = cur ? ubScH_1 : ubScH_0;
-        auto ubBF16 = cur ? ubF16_1 : ubF16_0;
-        auto b1_cur = cur ? b1_1    : b1_0;
-
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(bev);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(bev);
-
-        AscendC::Cast(ubBF16, lQs, AscendC::RoundMode::CAST_NONE, kChunkElem);
-        AscendC::Brcb(ubSc16, lSc, static_cast<uint8_t>(kChunkSc / 8u), brcb_p);
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(bev);
-        AscendC::PipeBarrier<PIPE_V>();
-
-        for (uint32_t b = 0; b < kChunkB; ++b) {
-            AscendC::Mul(ubBF16[b * 4096u],         ubBF16[b * 4096u],         ubSc16[b * 2048u], 2048u);
-            AscendC::Mul(ubBF16[b * 4096u + 2048u], ubBF16[b * 4096u + 2048u], ubSc16[b * 2048u], 2048u);
-        }
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(bev);
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(bev);
-
-        // ONE single linear 32KB UB -> L1 DataCopy! Overlaps with V on the other buffer!
-        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE3>(bev);
-        AscendC::DataCopy(b1_cur, ubBF16, kChunkElem);
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(bev);
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE1>(bev);
-
-        const uint32_t cbuf = nt & 1u;
-        const event_t  cev  = cbuf ? EVENT_ID1 : EVENT_ID0;
-        auto lC = cbuf ? c_1 : c_0;
-        if (ct == 0u) {
-            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(cev);
-        }
-
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE1>(bev);
-        const uint32_t a_kb_base = ct * kChunkKB;
-        for (uint32_t lk = 0; lk < kPerChunk; ++lk) {
-            const uint32_t lkb = lk * kB;
-            auto a2 = qA2.template AllocTensor<half>();
-            auto b2 = qB2.template AllocTensor<half>();
-            AscendC::LoadData(a2, a1[(a_kb_base + lkb) * BM * 16],
-                              AscendC::LoadData2DParams(0, kB, 1, 0, 0, false, 0));
-            AscendC::LoadData(b2, b1_cur[lkb * BN * 16],
-                              AscendC::LoadData2DParams(0, kB * nB, 1, 0, 0, false, 0));
-            qA2.EnQue(a2);
-            qB2.EnQue(b2);
-            a2 = qA2.template DeQue<half>();
-            b2 = qB2.template DeQue<half>();
-            AscendC::MmadParams mp;
-            mp.m = BM; mp.n = BN; mp.k = BK;
-            mp.cmatrixInitVal = (ct == 0u && lk == 0u);
-            AscendC::Mmad(lC, a2, b2, mp);
-            qA2.FreeTensor(a2);
-            qB2.FreeTensor(b2);
-        }
-        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE3>(bev);
-
-        if (ct + 1u == nChunksTile) {
-            AscendC::SetFlag<AscendC::HardEvent::M_FIX>(cev);
-            AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(cev);
-
-            AscendC::FixpipeParams<float> fp;
-            fp.cburstNum = nB; fp.burstLen = BM * 2; fp.srcStride = 0; fp.dstStride = BN;
-            fp.nz2ndParams.nz2ndEn = true; fp.nz2ndParams.originalNSize = BN; fp.nz2ndParams.ndNum = 1;
-            fp.quantParams.quantPre = QuantMode_t::NoQuant;
-            AscendC::Fixpipe(ubC, lC, fp);
-            AscendC::SetFlag<AscendC::HardEvent::FIX_M>(cev);
-            AscendC::PipeBarrier<PIPE_ALL>();
-
-            const uint32_t n0 = nt * BN;
-            for (uint32_t m = 0; m < M; ++m) {
-                AscendC::DataCopy(gC[static_cast<uint64_t>(m) * N + n0], ubC[m * BN], BN);
-            }
-            AscendC::PipeBarrier<PIPE_MTE3>();
-        }
-    }
-
-    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
-    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
-    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
-    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1);
-    AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE3>(EVENT_ID0);
-    AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE3>(EVENT_ID1);
-    AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
-    AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID1);
-}
-
 // Native INT8 Cube Q8_0 decode GEMV (M <= 16, N % 128 == 0, K % 1024 == 0, K <= 4096).
 // B_qs layout: [N/128, K/1024, 32, 128, 32] int8  (direct 1D 128KB GM->L1 DMA, ZERO UB round-trip!)
 // B_sc layout: [N/128, K/1024, 32, 128]     fp16
 // Uses kBGroup=4 batched Mmad(16,128,32) -> Fixpipe(CO1->UB) -> FP32 scale+acc,
 // overlapping MTE2(GM->L1) continuously with zero PIPE_ALL in the hot loop!
-extern "C" __global__ __aicore__ void asckit_k_gemv_q8_0_i8nz(asckit_q8_gemm_params_t p) {
+extern "C" __global__ __aicore__ void asckit_k_gemv_q8_0_i8nz(asckit_quant_gemm_params_t p) {
     const uint32_t M = p.M, N = p.N, K = p.K;
     if (M == 0 || N == 0 || K == 0) return;
 
@@ -734,10 +514,10 @@ extern "C" __global__ __aicore__ void asckit_k_gemv_q8_0_i8nz(asckit_q8_gemm_par
     AscendC::GlobalTensor<float>  gA, gC;
     AscendC::GlobalTensor<int8_t> gQs;
     AscendC::GlobalTensor<half>   gSc;
-    gA.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.A_f32)), static_cast<uint64_t>(M) * K);
-    gQs.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(static_cast<uintptr_t>(p.B_qs_i8)), static_cast<uint64_t>(N) * K);
-    gSc.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(static_cast<uintptr_t>(p.B_scales_f16)), static_cast<uint64_t>(N) * n_blocks_k);
-    gC.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.C_f32)), static_cast<uint64_t>(M) * N);
+    gA.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.A)), static_cast<uint64_t>(M) * K);
+    gQs.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(static_cast<uintptr_t>(p.B_qs)), static_cast<uint64_t>(N) * K);
+    gSc.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(static_cast<uintptr_t>(p.B_scales)), static_cast<uint64_t>(N) * n_blocks_k);
+    gC.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.C)), static_cast<uint64_t>(M) * N);
 
     // Ultra-fast M == 1 path:
     //   - Entire A_q (<= 64 KB for K <= 4096) resident in L0A (ZERO LoadData/TQue on A in hot loop!)
@@ -1204,7 +984,7 @@ extern "C" __global__ __aicore__ void asckit_k_gemv_q8_0_i8nz(asckit_q8_gemm_par
     AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID1);
 }
 
-extern "C" __global__ __aicore__ void asckit_k_gemv_q8_0_planar(asckit_q8_gemm_params_t p) {
+extern "C" __global__ __aicore__ void asckit_k_gemv_q8_0_planar(asckit_quant_gemm_params_t p) {
     const uint32_t M = p.M, N = p.N, K = p.K;
     if (M == 0 || N == 0 || K == 0) {
         return;
@@ -1214,10 +994,10 @@ extern "C" __global__ __aicore__ void asckit_k_gemv_q8_0_planar(asckit_q8_gemm_p
     AscendC::GlobalTensor<float>  gA, gC;
     AscendC::GlobalTensor<int8_t> gQs;
     AscendC::GlobalTensor<half>   gSc;
-    gA.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.A_f32)), static_cast<uint64_t>(M) * K);
-    gQs.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(static_cast<uintptr_t>(p.B_qs_i8)), static_cast<uint64_t>(N) * K);
-    gSc.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(static_cast<uintptr_t>(p.B_scales_f16)), static_cast<uint64_t>(N) * n_blocks_k);
-    gC.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.C_f32)), static_cast<uint64_t>(M) * N);
+    gA.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.A)), static_cast<uint64_t>(M) * K);
+    gQs.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(static_cast<uintptr_t>(p.B_qs)), static_cast<uint64_t>(N) * K);
+    gSc.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(static_cast<uintptr_t>(p.B_scales)), static_cast<uint64_t>(N) * n_blocks_k);
+    gC.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.C)), static_cast<uint64_t>(M) * N);
 
     if ((K % 512u == 0) && K <= 4096u) {
         if (K <= 1024u) {

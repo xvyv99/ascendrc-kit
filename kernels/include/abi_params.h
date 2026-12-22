@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-// Shared host <-> device POD parameter definitions.
+// Shared host <-> device POD parameter definitions for ALL ascendrc-kit kernels.
 // Device addresses are stored as uint64_t so bisheng (-x cce) can cast them
 // cleanly to __gm__ T* without cross-address-space void* diagnostics.
 
@@ -31,16 +31,29 @@ typedef struct asckit_gemm_params {
     uint32_t reserved;
 } asckit_gemm_params_t;
 
-typedef struct asckit_q8_gemm_params {
-    uint64_t A_f32;
-    uint64_t B_qs_i8;
-    uint64_t B_scales_f16;
-    uint64_t C_f32;
+typedef struct asckit_gqa_gemv_params {
+    uint64_t A;
+    uint64_t B;
+    uint64_t C;
+    uint32_t n_heads;
+    uint32_t n_kv_heads;
+    uint32_t N;
+    uint32_t K;
+    uint64_t stride_a;
+    uint64_t stride_b;
+    uint64_t stride_c;
+} asckit_gqa_gemv_params_t;
+
+typedef struct asckit_quant_gemm_params {
+    uint64_t A;
+    uint64_t B_qs;
+    uint64_t B_scales;
+    uint64_t C;
     uint32_t M;
     uint32_t N;
     uint32_t K;
     uint32_t reserved;
-} asckit_q8_gemm_params_t;
+} asckit_quant_gemm_params_t;
 
 typedef struct asckit_q4_multi_params {
     uint64_t A_f32;
@@ -107,7 +120,7 @@ typedef struct asckit_rope_params {
     uint64_t cos_lut;      // optional [lut_rows, half_d] float32
     uint64_t sin_lut;      // optional [lut_rows, half_d] float32
     uint32_t lut_rows;
-    uint32_t _pad;
+    uint32_t reserved;
 } asckit_rope_params_t;
 
 typedef struct asckit_rms_rope_params {
@@ -135,9 +148,33 @@ typedef struct asckit_softmax_params {
     uint32_t reserved;
 } asckit_softmax_params_t;
 
+typedef struct asckit_flash_attn_params {
+    uint64_t Q;
+    uint64_t K;
+    uint64_t V;
+    uint64_t mask;
+    uint64_t O;
+    uint32_t D;
+    uint32_t N_q;
+    uint32_t N_kv;
+    uint32_t H_q;
+    uint32_t H_kv;
+    uint32_t flags;    // bit0: has_mask, bit1: causal
+    float    scale;
+    uint64_t q_nb1;
+    uint64_t q_nb2;
+    uint64_t k_nb1;
+    uint64_t k_nb2;
+    uint64_t v_nb1;
+    uint64_t v_nb2;
+    uint64_t m_nb1;
+    uint64_t o_nb1;
+    uint64_t o_nb2;
+} asckit_flash_attn_params_t;
+
 typedef struct asckit_rows_params {
     uint64_t src;
-    uint64_t src_scales; // Q8_0 planar only
+    uint64_t src_scales; // Q8_0 planar adapter only
     uint64_t idx;
     uint64_t dst;
     uint32_t src_rows;
@@ -164,26 +201,24 @@ typedef struct asckit_cont4d_params {
 #ifdef __cplusplus
 }  // extern "C"
 
-static_assert(std::is_trivially_copyable<asckit_unary_params_t>::value,
-              "asckit_unary_params_t must be trivially copyable");
-static_assert(sizeof(asckit_unary_params_t) % 8 == 0,
-              "asckit_unary_params_t must be 8-byte aligned");
+#define ASCKIT_CHECK_ABI(T) \
+    static_assert(std::is_trivially_copyable<T>::value, #T " must be trivially copyable"); \
+    static_assert(sizeof(T) % 8 == 0, #T " must be 8-byte aligned")
 
-static_assert(std::is_trivially_copyable<asckit_gemm_params_t>::value,
-              "asckit_gemm_params_t must be trivially copyable");
-static_assert(sizeof(asckit_gemm_params_t) % 8 == 0,
-              "asckit_gemm_params_t must be 8-byte aligned");
+ASCKIT_CHECK_ABI(asckit_unary_params_t);
+ASCKIT_CHECK_ABI(asckit_gemm_params_t);
+ASCKIT_CHECK_ABI(asckit_gqa_gemv_params_t);
+ASCKIT_CHECK_ABI(asckit_quant_gemm_params_t);
+ASCKIT_CHECK_ABI(asckit_q4_multi_params_t);
+ASCKIT_CHECK_ABI(asckit_ewise_params_t);
+ASCKIT_CHECK_ABI(asckit_act_params_t);
+ASCKIT_CHECK_ABI(asckit_norm_params_t);
+ASCKIT_CHECK_ABI(asckit_rope_params_t);
+ASCKIT_CHECK_ABI(asckit_rms_rope_params_t);
+ASCKIT_CHECK_ABI(asckit_softmax_params_t);
+ASCKIT_CHECK_ABI(asckit_flash_attn_params_t);
+ASCKIT_CHECK_ABI(asckit_rows_params_t);
+ASCKIT_CHECK_ABI(asckit_cont4d_params_t);
 
-static_assert(std::is_trivially_copyable<asckit_q8_gemm_params_t>::value,
-              "asckit_q8_gemm_params_t must be trivially copyable");
-static_assert(sizeof(asckit_q8_gemm_params_t) % 8 == 0,
-              "asckit_q8_gemm_params_t must be 8-byte aligned");
-
-static_assert(sizeof(asckit_ewise_params_t) % 8 == 0 && std::is_trivially_copyable<asckit_ewise_params_t>::value, "");
-static_assert(sizeof(asckit_act_params_t) % 8 == 0 && std::is_trivially_copyable<asckit_act_params_t>::value, "");
-static_assert(sizeof(asckit_norm_params_t) % 8 == 0 && std::is_trivially_copyable<asckit_norm_params_t>::value, "");
-static_assert(sizeof(asckit_rope_params_t) % 8 == 0 && std::is_trivially_copyable<asckit_rope_params_t>::value, "");
-static_assert(sizeof(asckit_softmax_params_t) % 8 == 0 && std::is_trivially_copyable<asckit_softmax_params_t>::value, "");
-static_assert(sizeof(asckit_rows_params_t) % 8 == 0 && std::is_trivially_copyable<asckit_rows_params_t>::value, "");
-static_assert(sizeof(asckit_cont4d_params_t) % 8 == 0 && std::is_trivially_copyable<asckit_cont4d_params_t>::value, "");
+#undef ASCKIT_CHECK_ABI
 #endif

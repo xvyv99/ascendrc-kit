@@ -1,4 +1,5 @@
 #include "kernel_operator.h"
+#include "abi_params.h"
 #include "m300_hw.h"
 #include "vec_math.h"
 
@@ -6,30 +7,6 @@ namespace {
 
 static constexpr uint32_t kFlagHasMask = 1u << 0;
 static constexpr uint32_t kFlagCausal  = 1u << 1;
-
-struct flash_attn_params_t {
-    uint64_t Q;
-    uint64_t K;
-    uint64_t V;
-    uint64_t mask;
-    uint64_t O;
-    uint32_t D;
-    uint32_t N_q;
-    uint32_t N_kv;
-    uint32_t H_q;
-    uint32_t H_kv;
-    uint32_t flags;
-    float    scale;
-    uint64_t q_nb1;
-    uint64_t q_nb2;
-    uint64_t k_nb1;
-    uint64_t k_nb2;
-    uint64_t v_nb1;
-    uint64_t v_nb2;
-    uint64_t m_nb1;
-    uint64_t o_nb1;
-    uint64_t o_nb2;
-};
 
 // Pure PIPE_V ND [rows_pad, cols_pad] -> NZ [cols_pad/16, rows_pad, 16] packer for half.
 // ZERO PIPE_ALL, ZERO UB->UB DataCopy stall!
@@ -194,7 +171,7 @@ __aicore__ inline void issue_kv_tile(
 //   - Double-buffered K/V GM->UB DMA overlapped with Vector compute (NO_AUTO_SYNC)
 //   - Reuses K/V across all r2 Q heads with zero S/P DDR traffic
 //   - Fast single-tile path when max_active_kv <= 64 (covers tg1..tg64 with zero online rescale!)
-__aicore__ inline void flash_attn_decode_d128(const flash_attn_params_t& p) {
+__aicore__ inline void flash_attn_decode_d128(const asckit_flash_attn_params_t& p) {
     constexpr uint32_t D      = 128u;
     constexpr uint32_t BK     = 64u;
     constexpr uint32_t kMaxR2 = 8u;
@@ -471,7 +448,7 @@ __aicore__ inline void flash_attn_decode_d128(const flash_attn_params_t& p) {
 //   - Pure PIPE_V Adds ND->NZ packing (zero UB->UB DataCopy / PIPE_ALL!)
 //   - Explicit M_FIX / FIX_M / FIX_S / V_S / V_MTE3 / MTE3_MTE1 (ZERO PIPE_ALL in hot k0 loop!)
 //   - Diagonal-only causal masking + pre-scaled Q resident in L1!
-extern "C" __global__ __aicore__ void asckit_k_flash_attn_f16kv(flash_attn_params_t p) {
+extern "C" __global__ __aicore__ void asckit_k_flash_attn_f16kv(asckit_flash_attn_params_t p) {
     if (p.N_q == 0 || p.N_kv == 0 || p.H_q == 0 || p.H_kv == 0 || p.D != 128u) {
         return;
     }

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ascendrc-kit VERSION 0.2.0 LANGUAGES C CXX)
+project(ascendrc-kit VERSION 0.3.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -13,13 +13,14 @@ set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-option(ASCKIT_BUILD_STATIC      "Build static library libasckit.a"               ON)
-option(ASCKIT_BUILD_SHARED      "Build shared library libasckit.so"              ON)
-option(ASCKIT_DEFAULT_SHARED    "Alias asckit::asckit to shared library"         ON)
-option(ASCKIT_HOTLOAD_KERNELS   "Allow ASCKIT_KERNEL_DIR .o override at runtime" OFF)
-option(ASCKIT_ENABLE_TESTS      "Build GTest unit tests"                         OFF)
-option(ASCKIT_ENABLE_BENCH      "Build micro-benchmarks"                         OFF)
-option(ASCKIT_ENABLE_EXAMPLES   "Build examples"                                 OFF)
+option(ASCKIT_BUILD_STATIC         "Build static library libasckit.a"               ON)
+option(ASCKIT_BUILD_SHARED         "Build shared library libasckit.so"              ON)
+option(ASCKIT_DEFAULT_SHARED       "Alias asckit::asckit to shared library"         ON)
+option(ASCKIT_ENABLE_GGML_ADAPTER  "Build optional ggml block adapter layer"        ON)
+option(ASCKIT_HOTLOAD_KERNELS      "Allow ASCKIT_KERNEL_DIR .o override at runtime" OFF)
+option(ASCKIT_ENABLE_TESTS         "Build GTest unit tests"                         OFF)
+option(ASCKIT_ENABLE_BENCH         "Build micro-benchmarks"                         OFF)
+option(ASCKIT_ENABLE_EXAMPLES      "Build examples"                                 OFF)
 
 if(NOT ASCKIT_BUILD_STATIC AND NOT ASCKIT_BUILD_SHARED)
     message(FATAL_ERROR "At least one of ASCKIT_BUILD_STATIC or ASCKIT_BUILD_SHARED must be ON.")
@@ -31,10 +32,12 @@ include(AscendKernel)
 
 # ---------------------------------------------------------------------------
 # Device kernels (dav-m300, compiled directly via bisheng -x cce)
+#   Layer 1: kernels/core/*
+#   Layer 2: kernels/quant/*, kernels/llm/*
 # ---------------------------------------------------------------------------
 asckit_add_kernel(
     NAME cast_copy
-    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/common/cast_copy.cpp"
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/core/cast_copy.cpp"
     ENTRIES
         asckit_k_cast_f32_to_f16
         asckit_k_cast_f16_to_f32
@@ -50,7 +53,7 @@ asckit_add_kernel(
 asckit_add_kernel(
     NAME gemm_f16
     NO_AUTO_SYNC
-    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gemm/gemm_f16.cpp"
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/core/gemm_f16.cpp"
     ENTRIES
         asckit_k_gemm_f16_f32
         asckit_k_gemm_f16_f16
@@ -62,7 +65,7 @@ asckit_add_kernel(
 
 asckit_add_kernel(
     NAME gemm_f16_f32_mixed
-    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gemm/gemm_f16_f32_mixed.cpp"
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/core/gemm_f16_f32_mixed.cpp"
     ENTRIES
         asckit_k_gemm_f16_f32_mixed
 )
@@ -70,7 +73,7 @@ asckit_add_kernel(
 asckit_add_kernel(
     NAME gemv_f16
     NO_AUTO_SYNC
-    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gemm/gemv_f16.cpp"
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/core/gemv_f16.cpp"
     ENTRIES
         asckit_k_gemv_f16_f32
         asckit_k_gemv_f16_f32_bhead
@@ -79,7 +82,7 @@ asckit_add_kernel(
 asckit_add_kernel(
     NAME gemm_i8
     NO_AUTO_SYNC
-    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gemm/gemm_i8.cpp"
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/core/gemm_i8.cpp"
     ENTRIES
         asckit_k_gemm_i8_i32
         asckit_k_gemm_i8_i32_fast128
@@ -88,54 +91,8 @@ asckit_add_kernel(
 )
 
 asckit_add_kernel(
-    NAME gemv_q8
-    NO_AUTO_SYNC
-    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gemm/gemv_q8.cpp"
-    ENTRIES
-        asckit_k_gemv_q8_0_planar
-        asckit_k_gemv_q8_0_nz128
-        asckit_k_gemv_q8_0_i8nz
-)
-
-asckit_add_kernel(
-    NAME gemv_q4
-    NO_AUTO_SYNC
-    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gemm/gemv_q4.cpp"
-    ENTRIES
-        asckit_k_gemv_q4_0_i4nz
-        asckit_k_gemv_q4_0_i4nz_multi
-        asckit_k_dequant_q4_0_i4nz_to_f16
-)
-
-asckit_add_kernel(
-    NAME gemm_q4_f16
-    NO_AUTO_SYNC
-    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gemm/gemm_q4_f16.cpp"
-    ENTRIES
-        asckit_k_gemm_q4_0_i4nz_f16
-        asckit_k_gemm_q8_0_i8nz_f16
-)
-
-asckit_add_kernel(
-    NAME dequant_q8
-    NO_AUTO_SYNC
-    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/common/dequant_q8.cpp"
-    ENTRIES
-        asckit_k_dequant_q8_0_planar_to_f16
-        asckit_k_dequant_q8_0_nz128_to_f16
-        asckit_k_dequant_q8_0_i8nz_to_f16
-)
-
-asckit_add_kernel(
-    NAME gemm_q8
-    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gemm/gemm_q8.cpp"
-    ENTRIES
-        asckit_k_gemm_q8_0_planar
-)
-
-asckit_add_kernel(
     NAME elementwise
-    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/elementwise/elementwise.cpp"
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/core/elementwise.cpp"
     ENTRIES
         asckit_k_ewise_f32
         asckit_k_ewise_f16
@@ -145,7 +102,7 @@ asckit_add_kernel(
 
 asckit_add_kernel(
     NAME activation
-    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/elementwise/activation.cpp"
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/core/activation.cpp"
     ENTRIES
         asckit_k_unary_f32
         asckit_k_unary_f16
@@ -155,7 +112,7 @@ asckit_add_kernel(
 
 asckit_add_kernel(
     NAME norm
-    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/norm/norm.cpp"
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/core/norm.cpp"
     ENTRIES
         asckit_k_rms_norm_f32
         asckit_k_add_rms_norm_f32
@@ -163,31 +120,15 @@ asckit_add_kernel(
 )
 
 asckit_add_kernel(
-    NAME rope
-    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/rope/rope.cpp"
-    ENTRIES
-        asckit_k_rope_f32
-        asckit_k_rms_norm_rope_f32
-)
-
-asckit_add_kernel(
     NAME softmax
-    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/softmax/softmax.cpp"
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/core/softmax.cpp"
     ENTRIES
         asckit_k_softmax_f32
 )
 
 asckit_add_kernel(
-    NAME flash_attn
-    NO_AUTO_SYNC
-    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/attention/flash_attn.cpp"
-    ENTRIES
-        asckit_k_flash_attn_f16kv
-)
-
-asckit_add_kernel(
-    NAME embedding_kv
-    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/embedding_kv/embedding_kv.cpp"
+    NAME indexing
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/core/indexing.cpp"
     ENTRIES
         asckit_k_get_rows_f32
         asckit_k_get_rows_f16
@@ -198,6 +139,66 @@ asckit_add_kernel(
         asckit_k_set_rows_f16_transpose_2d
         asckit_k_cont_4d_f32
         asckit_k_cont_4d_f16
+)
+
+asckit_add_kernel(
+    NAME gemv_q8
+    NO_AUTO_SYNC
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/quant/gemv_q8.cpp"
+    ENTRIES
+        asckit_k_gemv_q8_0_planar
+        asckit_k_gemv_q8_0_i8nz
+)
+
+asckit_add_kernel(
+    NAME gemv_q4
+    NO_AUTO_SYNC
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/quant/gemv_q4.cpp"
+    ENTRIES
+        asckit_k_gemv_q4_0_i4nz
+        asckit_k_gemv_q4_0_i4nz_multi
+        asckit_k_dequant_q4_0_i4nz_to_f16
+)
+
+asckit_add_kernel(
+    NAME gemm_quant_f16
+    NO_AUTO_SYNC
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/quant/gemm_quant_f16.cpp"
+    ENTRIES
+        asckit_k_gemm_q4_0_i4nz_f16
+        asckit_k_gemm_q8_0_i8nz_f16
+)
+
+asckit_add_kernel(
+    NAME dequant_q8
+    NO_AUTO_SYNC
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/quant/dequant_q8.cpp"
+    ENTRIES
+        asckit_k_dequant_q8_0_planar_to_f16
+        asckit_k_dequant_q8_0_i8nz_to_f16
+)
+
+asckit_add_kernel(
+    NAME gemm_q8_planar
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/quant/gemm_q8_planar.cpp"
+    ENTRIES
+        asckit_k_gemm_q8_0_planar
+)
+
+asckit_add_kernel(
+    NAME rope
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/llm/rope.cpp"
+    ENTRIES
+        asckit_k_rope_f32
+        asckit_k_rms_norm_rope_f32
+)
+
+asckit_add_kernel(
+    NAME flash_attn
+    NO_AUTO_SYNC
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/llm/flash_attn.cpp"
+    ENTRIES
+        asckit_k_flash_attn_f16kv
 )
 
 asckit_finalize_kernels(
@@ -213,17 +214,30 @@ set(ASCKIT_HOST_SOURCES
     src/runtime/kernel_loader.cpp
     src/runtime/memory.cpp
     src/runtime/workspace.cpp
-    src/ops/cast_copy.cpp
-    src/ops/pack_quant.cpp
-    src/ops/gemm.cpp
-    src/ops/phase3_ops.cpp
+    src/core/cast_copy.cpp
+    src/core/layout.cpp
+    src/core/gemm.cpp
+    src/core/elementwise.cpp
+    src/core/norm_softmax.cpp
+    src/core/indexing.cpp
+    src/quant/quant_ops.cpp
+    src/llm/llm_ops.cpp
     ${ASCKIT_KERNEL_EMBED_SOURCES}
 )
+
+if(ASCKIT_ENABLE_GGML_ADAPTER)
+    list(APPEND ASCKIT_HOST_SOURCES
+        src/adapters/ggml/pack_ggml.cpp
+        src/adapters/ggml/ggml_ops.cpp
+    )
+endif()
 
 add_library(asckit_objects OBJECT ${ASCKIT_HOST_SOURCES})
 add_dependencies(asckit_objects asckit_kernels)
 
 target_compile_definitions(asckit_objects
+    PUBLIC
+        $<$<BOOL:${ASCKIT_ENABLE_GGML_ADAPTER}>:ASCKIT_WITH_GGML_ADAPTER=1>
     PRIVATE
         $<$<BOOL:${ASCKIT_HOTLOAD_KERNELS}>:ASCKIT_HOTLOAD_KERNELS=1>
 )
@@ -262,6 +276,7 @@ if(ASCKIT_BUILD_STATIC)
             ${ASCKIT_CANN_INCLUDE_DIR}
     )
     target_link_directories(asckit_static PUBLIC ${ASCKIT_CANN_LIB_DIR})
+    target_compile_definitions(asckit_static PUBLIC $<$<BOOL:${ASCKIT_ENABLE_GGML_ADAPTER}>:ASCKIT_WITH_GGML_ADAPTER=1>)
     target_link_libraries(asckit_static PUBLIC ascendcl runtime)
     list(APPEND ASCKIT_EXPORT_TARGETS asckit_static)
 endif()
@@ -291,6 +306,7 @@ if(ASCKIT_BUILD_SHARED)
         PUBLIC  ascendcl
         PRIVATE runtime
     )
+    target_compile_definitions(asckit_shared PUBLIC $<$<BOOL:${ASCKIT_ENABLE_GGML_ADAPTER}>:ASCKIT_WITH_GGML_ADAPTER=1>)
     list(APPEND ASCKIT_EXPORT_TARGETS asckit_shared)
 endif()
 

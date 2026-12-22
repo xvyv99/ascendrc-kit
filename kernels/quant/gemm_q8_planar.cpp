@@ -9,7 +9,7 @@ static constexpr uint32_t kQ8Block = 32;
 // L1-resident dequantized B slab: each [128, K] weight tile is loaded via 2D burst DMA
 // and dequantized into L1 NZ FP16 ONCE per nTile, then reused across all mTiles.
 // Requires M % 128 == 0, N % 128 == 0, K % 64 == 0, K <= 1024.
-__aicore__ inline void gemm_q8_fast128(const asckit_q8_gemm_params_t& p) {
+__aicore__ inline void gemm_q8_fast128(const asckit_quant_gemm_params_t& p) {
     constexpr uint32_t BM = 128, BN = 128, BK = 64;
     constexpr uint16_t mB = BM / 16, nB = BN / 16, kB = BK / 16;
     constexpr uint32_t kMaxSlabK = 1024;
@@ -22,10 +22,10 @@ __aicore__ inline void gemm_q8_fast128(const asckit_q8_gemm_params_t& p) {
     AscendC::GlobalTensor<float>  gA, gC;
     AscendC::GlobalTensor<int8_t> gQs;
     AscendC::GlobalTensor<half>   gSc;
-    gA.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.A_f32)), static_cast<uint64_t>(M) * K);
-    gQs.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(static_cast<uintptr_t>(p.B_qs_i8)), static_cast<uint64_t>(N) * K);
-    gSc.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(static_cast<uintptr_t>(p.B_scales_f16)), static_cast<uint64_t>(N) * n_blocks_k);
-    gC.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.C_f32)), static_cast<uint64_t>(M) * N);
+    gA.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.A)), static_cast<uint64_t>(M) * K);
+    gQs.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(static_cast<uintptr_t>(p.B_qs)), static_cast<uint64_t>(N) * K);
+    gSc.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(static_cast<uintptr_t>(p.B_scales)), static_cast<uint64_t>(N) * n_blocks_k);
+    gC.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.C)), static_cast<uint64_t>(M) * N);
 
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::A1>  bufA1;
@@ -170,7 +170,7 @@ __aicore__ inline void gemm_q8_fast128(const asckit_q8_gemm_params_t& p) {
 }  // namespace
 
 // Prefill fused dequant + FP16 Cube GEMM for planar Q8_0 weights.
-extern "C" __global__ __aicore__ void asckit_k_gemm_q8_0_planar(asckit_q8_gemm_params_t p) {
+extern "C" __global__ __aicore__ void asckit_k_gemm_q8_0_planar(asckit_quant_gemm_params_t p) {
     const uint32_t M = p.M, N = p.N, K = p.K;
     if (M == 0 || N == 0 || K == 0) {
         return;
@@ -196,10 +196,10 @@ extern "C" __global__ __aicore__ void asckit_k_gemm_q8_0_planar(asckit_q8_gemm_p
     AscendC::GlobalTensor<float>  gA, gC;
     AscendC::GlobalTensor<int8_t> gQs;
     AscendC::GlobalTensor<half>   gSc;
-    gA.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.A_f32)), static_cast<uint64_t>(M) * K);
-    gQs.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(static_cast<uintptr_t>(p.B_qs_i8)), static_cast<uint64_t>(N) * K);
-    gSc.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(static_cast<uintptr_t>(p.B_scales_f16)), static_cast<uint64_t>(N) * n_blocks_k);
-    gC.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.C_f32)), static_cast<uint64_t>(M) * N);
+    gA.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.A)), static_cast<uint64_t>(M) * K);
+    gQs.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(static_cast<uintptr_t>(p.B_qs)), static_cast<uint64_t>(N) * K);
+    gSc.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(static_cast<uintptr_t>(p.B_scales)), static_cast<uint64_t>(N) * n_blocks_k);
+    gC.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.C)), static_cast<uint64_t>(M) * N);
 
     pipe.InitBuffer(qA1,  1, BM * BK * sizeof(half));
     pipe.InitBuffer(qB1,  1, BN * BK * sizeof(half));

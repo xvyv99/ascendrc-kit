@@ -1,5 +1,6 @@
 #include "kernel_operator.h"
 #include "m300_hw.h"
+#include "quant_vec.h"
 
 namespace {
 
@@ -98,108 +99,6 @@ extern "C" __global__ __aicore__ void asckit_k_dequant_q8_0_planar_to_f16(
     }
 }
 
-// Double-buffered linear Q8_0 NZ128-slab1024 -> F16 NZ128-slab1024 dequantization.
-// Layout: qs [N/128, K/1024, 32, 2, 128, 16] i8, scales [N/128, K/1024, 32, 128] f16,
-//         dst [N/128, K/1024, 64, 128, 16] f16 (100% linear 1D in & out!).
-extern "C" __global__ __aicore__ void asckit_k_dequant_q8_0_nz128_to_f16(
-    GM_ADDR qs_nz, GM_ADDR scales_nz, GM_ADDR dst_f16_nz, uint64_t n_blocks) {
-    if (n_blocks == 0) return;
-
-    // 4 Q8_0 b-groups per tile (4 * 2 * 128 * 16 = 16384 elems, 4 * 128 = 512 scales).
-    constexpr uint32_t kTileB     = 4u;
-    constexpr uint32_t kTileSc    = kTileB * 128u;        // 512 scales
-    constexpr uint32_t kTileElems = kTileSc * 32u;        // 16384 elems
-    const uint64_t n_b_groups     = n_blocks / 128u;      // multiple of 32
-    const uint64_t total_elems    = n_blocks * 32u;
-
-    AscendC::GlobalTensor<int8_t> gQs;
-    AscendC::GlobalTensor<half>   gSc, gDst;
-    gQs.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(qs_nz), total_elems);
-    gSc.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(scales_nz), n_blocks);
-    gDst.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(dst_f16_nz), total_elems);
-
-    AscendC::TPipe pipe;
-    AscendC::TQue<AscendC::QuePosition::VECIN, 2>  qQs, qSc;
-    AscendC::TQue<AscendC::QuePosition::VECOUT, 2> qDst;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> bSc16;
-
-    // UB: 2*16KB(qs) + 2*1KB(sc) + 2*32KB(dst) + 16KB(sc16) = 114 KB <= 248 KB.
-    pipe.InitBuffer(qQs,   2, kTileElems * sizeof(int8_t));
-    pipe.InitBuffer(qSc,   2, kTileSc * sizeof(half));
-    pipe.InitBuffer(qDst,  2, kTileElems * sizeof(half));
-    pipe.InitBuffer(bSc16, kTileSc * 16u * sizeof(half));
-
-    auto ubSc16 = bSc16.Get<half>();
-    const AscendC::BrcbRepeatParams brcb_p(1, 8);
-
-    for (uint64_t bg = 0; bg < n_b_groups; bg += kTileB) {
-        const uint64_t e0 = bg * 4096u;
-        const uint64_t s0 = bg * 128u;
-
-        auto lQs = qQs.AllocTensor<int8_t>();
-        auto lSc = qSc.AllocTensor<half>();
-        AscendC::DataCopy(lQs, gQs[e0], kTileElems);
-        AscendC::DataCopy(lSc, gSc[s0], kTileSc);
-        qQs.EnQue(lQs);
-        qSc.EnQue(lSc);
-
-        lQs = qQs.DeQue<int8_t>();
-        lSc = qSc.DeQue<half>();
-        auto lDst = qDst.AllocTensor<half>();
-
-        AscendC::Cast(lDst, lQs, AscendC::RoundMode::CAST_NONE, kTileElems);
-        AscendC::Brcb(ubSc16, lSc, static_cast<uint8_t>(kTileSc / 8u), brcb_p);
-        qQs.FreeTensor(lQs);
-        qSc.FreeTensor(lSc);
-        AscendC::PipeBarrier<PIPE_V>();
-
-        for (uint32_t b = 0; b < kTileB; ++b) {
-            AscendC::Mul(lDst[b * 4096u],         lDst[b * 4096u],         ubSc16[b * 2048u], 2048u);
-            AscendC::Mul(lDst[b * 4096u + 2048u], lDst[b * 4096u + 2048u], ubSc16[b * 2048u], 2048u);
-        }
-        qDst.EnQue(lDst);
-
-        lDst = qDst.DeQue<half>();
-        AscendC::DataCopy(gDst[e0], lDst, kTileElems);
-        qDst.FreeTensor(lDst);
-    }
-}
-
-// 4x-unrolled full-width 256B split: [128, 32] -> [2, 128, 16] half/uint16 via dav-m300 vsldb(blkStride=2).
-__aicore__ inline void split_128x32_to_2x128x16_u16(
-    const AscendC::LocalTensor<uint16_t>& ubDstLo,
-    const AscendC::LocalTensor<uint16_t>& ubDstHi,
-    const AscendC::LocalTensor<uint16_t>& ubSrc) {
-    __ubuf__ uint16_t* pLo = (__ubuf__ uint16_t*)ubDstLo.GetPhyAddr();
-    __ubuf__ uint16_t* pHi = (__ubuf__ uint16_t*)ubDstHi.GetPhyAddr();
-    __ubuf__ uint16_t* pS  = (__ubuf__ uint16_t*)ubSrc.GetPhyAddr();
-    __VEC_SCOPE__ {
-        vector_u16 l0, l1, l2, l3, h0, h1, h2, h3;
-        vector_bool preg = pset_b16(PAT_ALL);
-        uint32_t sc = (2u << 16);
-        for (uint16_t j = 0; j < 4u; ++j) {
-            const uint32_t os = static_cast<uint32_t>(j) * 1024u;
-            const uint32_t od = static_cast<uint32_t>(j) * 512u;
-            vsldb(l0, pS + os,         sc, preg);
-            vsldb(l1, pS + os + 256u,  sc, preg);
-            vsldb(l2, pS + os + 512u,  sc, preg);
-            vsldb(l3, pS + os + 768u,  sc, preg);
-            vsldb(h0, pS + os + 16u,   sc, preg);
-            vsldb(h1, pS + os + 272u,  sc, preg);
-            vsldb(h2, pS + os + 528u,  sc, preg);
-            vsldb(h3, pS + os + 784u,  sc, preg);
-            vsts(l0, pLo, od,         NORM_B16, preg);
-            vsts(l1, pLo, od + 128u,  NORM_B16, preg);
-            vsts(l2, pLo, od + 256u,  NORM_B16, preg);
-            vsts(l3, pLo, od + 384u,  NORM_B16, preg);
-            vsts(h0, pHi, od,         NORM_B16, preg);
-            vsts(h1, pHi, od + 128u,  NORM_B16, preg);
-            vsts(h2, pHi, od + 256u,  NORM_B16, preg);
-            vsts(h3, pHi, od + 384u,  NORM_B16, preg);
-        }
-    }
-}
-
 // Convert native INT8 Cube C0=32 Q8_0 NZ128-slab1024 -> F16 NZ128-slab1024.
 //   qs:     [N/128, K/1024, 32, 128, 32] int8
 //   scales: [N/128, K/1024, 32, 128]     fp16
@@ -264,7 +163,7 @@ extern "C" __global__ __aicore__ void asckit_k_dequant_q8_0_i8nz_to_f16(
         AscendC::Mul(ubTmp, ubTmp, ubSc32, kTileElems);
         AscendC::PipeBarrier<PIPE_V>();
         for (uint32_t b = 0; b < kTileB; ++b) {
-            split_128x32_to_2x128x16_u16(lDst_u16[b * 4096u], lDst_u16[b * 4096u + 2048u], ubTmp_u16[b * 4096u]);
+            asckit::quant_vec::split_128x32_to_2x128x16_u16(lDst_u16[b * 4096u], lDst_u16[b * 4096u + 2048u], ubTmp_u16[b * 4096u]);
         }
         qDst.EnQue(lDst);
 

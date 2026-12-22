@@ -1,0 +1,99 @@
+#pragma once
+
+#include "asckit/context.h"
+#include "asckit/types.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ==========================================================================
+ * Layer 2a: Framework-Agnostic Quantized SOA Operators (Q8 / Q4, group=32)
+ *
+ * All functions accept split (qs, scales) SOA buffers directly with zero
+ * dependency on ggml or any external framework block format.
+ * ========================================================================== */
+
+/* -- Device Dequantization -> FP16 ----------------------------------------- */
+
+ASCKIT_API asckit_status_t asckit_quant_dequant_q8_planar(asckit_ctx_t      ctx,
+                                                          int64_t           n_elems,
+                                                          const int8_t*     src_qs,
+                                                          const aclFloat16* src_scales,
+                                                          aclFloat16*       dst_f16);
+
+ASCKIT_API asckit_status_t asckit_quant_dequant_q8_i8nz(asckit_ctx_t      ctx,
+                                                        int64_t           n_elems,
+                                                        const int8_t*     src_qs_i8nz,
+                                                        const aclFloat16* src_scales_nz,
+                                                        aclFloat16*       dst_f16_nz);
+
+ASCKIT_API asckit_status_t asckit_quant_dequant_q4_i4nz(asckit_ctx_t      ctx,
+                                                        int64_t           n_elems,
+                                                        const uint8_t*    src_qs_i4nz,
+                                                        const aclFloat16* src_scales_nz,
+                                                        aclFloat16*       dst_f16_nz);
+
+/* -- Quantized GEMV / GEMM ------------------------------------------------- */
+
+ASCKIT_API asckit_status_t asckit_quant_gemm_q8_planar(asckit_ctx_t      ctx,
+                                                       int64_t           M,
+                                                       int64_t           N,
+                                                       int64_t           K,
+                                                       const float*      A_f32,
+                                                       const int8_t*     B_qs_i8,
+                                                       const aclFloat16* B_scales_f16,
+                                                       float*            C_f32);
+
+/* Native INT8 Cube Q8 decode GEMV (M <= 16, N % 128 == 0, K % 1024 == 0, K <= 4096). */
+ASCKIT_API asckit_status_t asckit_quant_gemv_q8_i8nz(asckit_ctx_t      ctx,
+                                                     int64_t           M,
+                                                     int64_t           N,
+                                                     int64_t           K,
+                                                     const float*      A_f32,
+                                                     const int8_t*     B_qs_i8nz,
+                                                     const aclFloat16* B_scales_nz,
+                                                     float*            C_f32);
+
+/* Native INT8 Cube nibble-paired Q4 decode GEMV (M == 1, N % 128 == 0, K % 1024 == 0, K <= 8192). */
+ASCKIT_API asckit_status_t asckit_quant_gemv_q4_i4nz(asckit_ctx_t      ctx,
+                                                     int64_t           M,
+                                                     int64_t           N,
+                                                     int64_t           K,
+                                                     const float*      A_f32,
+                                                     const uint8_t*    B_qs_i4nz,
+                                                     const aclFloat16* B_scales_nz,
+                                                     float*            C_f32);
+
+/* Multi-output Q4 decode GEMV (1..4 matrices sharing A[0..K-1], single launch). */
+ASCKIT_API asckit_status_t asckit_quant_gemv_q4_i4nz_multi(asckit_ctx_t             ctx,
+                                                           int64_t                  K,
+                                                           const float*             A_f32,
+                                                           int32_t                  n_mats,
+                                                           const int64_t*           Ns,
+                                                           const uint8_t* const*    B_qs_list,
+                                                           const aclFloat16* const* B_scales_list,
+                                                           float* const*            C_f32_list);
+
+/* Fused on-chip dequant + FP16 Cube prefill GEMM (M % 128 == 0, N % 128 == 0, K % 1024 == 0). */
+ASCKIT_API asckit_status_t asckit_quant_gemm_q4_i4nz_f16(asckit_ctx_t      ctx,
+                                                         int64_t           M,
+                                                         int64_t           N,
+                                                         int64_t           K,
+                                                         const aclFloat16* A_f16,
+                                                         const uint8_t*    B_qs_i4nz,
+                                                         const aclFloat16* B_scales_nz,
+                                                         float*            C_f32);
+
+ASCKIT_API asckit_status_t asckit_quant_gemm_q8_i8nz_f16(asckit_ctx_t      ctx,
+                                                         int64_t           M,
+                                                         int64_t           N,
+                                                         int64_t           K,
+                                                         const aclFloat16* A_f16,
+                                                         const int8_t*     B_qs_i8nz,
+                                                         const aclFloat16* B_scales_nz,
+                                                         float*            C_f32);
+
+#ifdef __cplusplus
+}  /* extern "C" */
+#endif

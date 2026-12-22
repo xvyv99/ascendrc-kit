@@ -1,87 +1,8 @@
 #include "kernel_operator.h"
 #include "abi_params.h"
+#include "quant_vec.h"
 
 namespace {
-
-// 4x-unrolled single-pass fused Q4 nibble unpack directly to SIGNED int8 [-8..+7] per byte!
-// Eliminates Adds(-8.0f) + PipeBarrier completely:
-//   b3 = (q & 0x0808) * 31  -> 0x00 or 0xF8 per byte (8*31=248<=255, zero carry!)
-//   hi = 0xF8F8 - b3        -> 0xF8 if q<8, 0x00 if q>=8 (zero borrow!)
-//   out = (q & 0x0707) | hi -> exact two's complement int8(q - 8) in [-8..+7]!
-template <uint16_t NUM_GROUPS_OF_4>
-__aicore__ inline void unpack_q4_u16_signed4(
-    const AscendC::LocalTensor<uint16_t>& ubLo,
-    const AscendC::LocalTensor<uint16_t>& ubHi,
-    const AscendC::LocalTensor<uint16_t>& ubSrc,
-    const AscendC::LocalTensor<uint16_t>& ubConst) {
-    __ubuf__ uint16_t* pLo = (__ubuf__ uint16_t*)ubLo.GetPhyAddr();
-    __ubuf__ uint16_t* pHi = (__ubuf__ uint16_t*)ubHi.GetPhyAddr();
-    __ubuf__ uint16_t* pS  = (__ubuf__ uint16_t*)ubSrc.GetPhyAddr();
-    __ubuf__ uint16_t* pC  = (__ubuf__ uint16_t*)ubConst.GetPhyAddr();
-    __VEC_SCOPE__ {
-        vector_u16 v07, v08, vF8, v31, s, l, h, b3, t;
-        uint32_t sreg = 128u;
-        vector_bool preg = plt_b16(sreg, POST_UPDATE);
-        vlds(v07, pC,        0, NORM);
-        vlds(v08, pC + 128u, 0, NORM);
-        vlds(vF8, pC + 256u, 0, NORM);
-        vlds(v31, pC + 384u, 0, NORM);
-        for (uint16_t j = 0; j < static_cast<uint16_t>(NUM_GROUPS_OF_4 * 4u); ++j) {
-            const uint32_t r = static_cast<uint32_t>(j) * 128u;
-            vlds(s, pS, r, NORM);
-            // lo nibble (even block)
-            vand(l,  s,  v07, preg, MODE_ZEROING);
-            vand(b3, s,  v08, preg, MODE_ZEROING);
-            vmul(t,  b3, v31, preg, MODE_ZEROING);
-            vsub(t,  vF8, t,  preg, MODE_ZEROING);
-            vor(l,   l,  t,   preg, MODE_ZEROING);
-            vsts(l,  pLo, r, NORM_B16, preg);
-            // hi nibble (odd block)
-            vshrs(h, s,  (int16_t)4, preg, MODE_ZEROING);
-            vand(b3, h,  v08, preg, MODE_ZEROING);
-            vand(h,  h,  v07, preg, MODE_ZEROING);
-            vmul(t,  b3, v31, preg, MODE_ZEROING);
-            vsub(t,  vF8, t,  preg, MODE_ZEROING);
-            vor(h,   h,  t,   preg, MODE_ZEROING);
-            vsts(h,  pHi, r, NORM_B16, preg);
-        }
-    }
-}
-
-// 4x-unrolled full-width 256B split: [128, 32] -> [2, 128, 16] half/uint16 via dav-m300 vsldb(blkStride=2).
-__aicore__ inline void split_128x32_to_2x128x16_u16(
-    const AscendC::LocalTensor<uint16_t>& ubDstLo,
-    const AscendC::LocalTensor<uint16_t>& ubDstHi,
-    const AscendC::LocalTensor<uint16_t>& ubSrc) {
-    __ubuf__ uint16_t* pLo = (__ubuf__ uint16_t*)ubDstLo.GetPhyAddr();
-    __ubuf__ uint16_t* pHi = (__ubuf__ uint16_t*)ubDstHi.GetPhyAddr();
-    __ubuf__ uint16_t* pS  = (__ubuf__ uint16_t*)ubSrc.GetPhyAddr();
-    __VEC_SCOPE__ {
-        vector_u16 l0, l1, l2, l3, h0, h1, h2, h3;
-        vector_bool preg = pset_b16(PAT_ALL);
-        uint32_t sc = (2u << 16);
-        for (uint16_t j = 0; j < 4u; ++j) {
-            const uint32_t os = static_cast<uint32_t>(j) * 1024u;
-            const uint32_t od = static_cast<uint32_t>(j) * 512u;
-            vsldb(l0, pS + os,         sc, preg);
-            vsldb(l1, pS + os + 256u,  sc, preg);
-            vsldb(l2, pS + os + 512u,  sc, preg);
-            vsldb(l3, pS + os + 768u,  sc, preg);
-            vsldb(h0, pS + os + 16u,   sc, preg);
-            vsldb(h1, pS + os + 272u,  sc, preg);
-            vsldb(h2, pS + os + 528u,  sc, preg);
-            vsldb(h3, pS + os + 784u,  sc, preg);
-            vsts(l0, pLo, od,         NORM_B16, preg);
-            vsts(l1, pLo, od + 128u,  NORM_B16, preg);
-            vsts(l2, pLo, od + 256u,  NORM_B16, preg);
-            vsts(l3, pLo, od + 384u,  NORM_B16, preg);
-            vsts(h0, pHi, od,         NORM_B16, preg);
-            vsts(h1, pHi, od + 128u,  NORM_B16, preg);
-            vsts(h2, pHi, od + 256u,  NORM_B16, preg);
-            vsts(h3, pHi, od + 384u,  NORM_B16, preg);
-        }
-    }
-}
 
 // Dequant one [128, 1024] Q4_0 i4nz slab directly into L1 B1 (FP16 NZ128-slab1024 layout).
 // ZERO FP16 weight write/read to DDR! Double-buffered MTE2 || V || MTE3 using EVENT_ID2/3 only.
@@ -149,7 +70,7 @@ __aicore__ inline void dequant_q4_slab_to_b1(
         auto lOut_u16 = lOut.template ReinterpretCast<uint16_t>();
 
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ev);
-        unpack_q4_u16_signed4<8u>(ubLo_u16, ubHi_u16, lQs, ubMask);
+        asckit::quant_vec::unpack_q4_u16_signed4<8u>(ubLo_u16, ubHi_u16, lQs, ubMask);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev);
         AscendC::PipeBarrier<PIPE_V>();
 
@@ -159,7 +80,7 @@ __aicore__ inline void dequant_q4_slab_to_b1(
         AscendC::PipeBarrier<PIPE_V>();
         for (uint32_t bp = 0u; bp < kPairs; ++bp) {
             const uint32_t dst_o = (2u * bp) * 4096u;
-            split_128x32_to_2x128x16_u16(lOut_u16[dst_o], lOut_u16[dst_o + 2048u], ubTmp_u16[bp * 4096u]);
+            asckit::quant_vec::split_128x32_to_2x128x16_u16(lOut_u16[dst_o], lOut_u16[dst_o + 2048u], ubTmp_u16[bp * 4096u]);
         }
         AscendC::PipeBarrier<PIPE_V>();
         for (uint32_t bp = 0u; bp < kPairs; ++bp) {
@@ -177,7 +98,7 @@ __aicore__ inline void dequant_q4_slab_to_b1(
         AscendC::PipeBarrier<PIPE_V>();
         for (uint32_t bp = 0u; bp < kPairs; ++bp) {
             const uint32_t dst_o = (2u * bp + 1u) * 4096u;
-            split_128x32_to_2x128x16_u16(lOut_u16[dst_o], lOut_u16[dst_o + 2048u], ubTmp_u16[bp * 4096u]);
+            asckit::quant_vec::split_128x32_to_2x128x16_u16(lOut_u16[dst_o], lOut_u16[dst_o + 2048u], ubTmp_u16[bp * 4096u]);
         }
         AscendC::PipeBarrier<PIPE_V>();
         for (uint32_t bp = 0u; bp < kPairs; ++bp) {
@@ -252,7 +173,7 @@ __aicore__ inline void dequant_q8_slab_to_b1(
         AscendC::Mul(ubTmp, ubTmp, ubSc32, kTileElems);
         AscendC::PipeBarrier<PIPE_V>();
         for (uint32_t b = 0u; b < kTileB; ++b) {
-            split_128x32_to_2x128x16_u16(lOut_u16[b * 4096u], lOut_u16[b * 4096u + 2048u], ubTmp_u16[b * 4096u]);
+            asckit::quant_vec::split_128x32_to_2x128x16_u16(lOut_u16[b * 4096u], lOut_u16[b * 4096u + 2048u], ubTmp_u16[b * 4096u]);
         }
 
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ev);
@@ -267,7 +188,7 @@ __aicore__ inline void dequant_q8_slab_to_b1(
 // Fused Q4_0 i4nz-slab1024 -> FP16 Cube GEMM: C[M, N] = A_f16[M, K] * dequant(B_i4nz)^T.
 // Requires M % 128 == 0, N % 128 == 0, K % 1024 == 0.
 // Completely eliminates dqQ4 FP16 weight DDR write/read roundtrip!
-extern "C" __global__ __aicore__ void asckit_k_gemm_q4_0_i4nz_f16(asckit_q8_gemm_params_t p) {
+extern "C" __global__ __aicore__ void asckit_k_gemm_q4_0_i4nz_f16(asckit_quant_gemm_params_t p) {
     const uint32_t M = p.M, N = p.N, K = p.K;
     if (M == 0u || N == 0u || K == 0u || (M % 128u) != 0u || (N % 128u) != 0u || (K % 1024u) != 0u) {
         return;
@@ -299,12 +220,12 @@ extern "C" __global__ __aicore__ void asckit_k_gemm_q4_0_i4nz_f16(asckit_q8_gemm
     AscendC::GlobalTensor<half>     gA, gSc;
     AscendC::GlobalTensor<uint16_t> gQs;
     AscendC::GlobalTensor<float>    gC;
-    gA.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(static_cast<uintptr_t>(p.A_f32)), static_cast<uint64_t>(M) * K);
-    gQs.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(static_cast<uintptr_t>(p.B_qs_i8)),
+    gA.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(static_cast<uintptr_t>(p.A)), static_cast<uint64_t>(M) * K);
+    gQs.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(static_cast<uintptr_t>(p.B_qs)),
                         static_cast<uint64_t>(total_steps) * (8u * kTileU16));
-    gSc.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(static_cast<uintptr_t>(p.B_scales_f16)),
+    gSc.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(static_cast<uintptr_t>(p.B_scales)),
                         static_cast<uint64_t>(total_steps) * 4096u);
-    gC.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.C_f32)), static_cast<uint64_t>(M) * N);
+    gC.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.C)), static_cast<uint64_t>(M) * N);
 
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::A1> bufA1;
@@ -480,7 +401,7 @@ extern "C" __global__ __aicore__ void asckit_k_gemm_q4_0_i4nz_f16(asckit_q8_gemm
 
 // Fused Q8_0 i8nz-slab1024 -> FP16 Cube GEMM: C[M, N] = A_f16[M, K] * dequant(B_i8nz)^T.
 // Requires M % 128 == 0, N % 128 == 0, K % 1024 == 0.
-extern "C" __global__ __aicore__ void asckit_k_gemm_q8_0_i8nz_f16(asckit_q8_gemm_params_t p) {
+extern "C" __global__ __aicore__ void asckit_k_gemm_q8_0_i8nz_f16(asckit_quant_gemm_params_t p) {
     const uint32_t M = p.M, N = p.N, K = p.K;
     if (M == 0u || N == 0u || K == 0u || (M % 128u) != 0u || (N % 128u) != 0u || (K % 1024u) != 0u) {
         return;
@@ -510,12 +431,12 @@ extern "C" __global__ __aicore__ void asckit_k_gemm_q8_0_i8nz_f16(asckit_q8_gemm
     AscendC::GlobalTensor<half>   gA, gSc;
     AscendC::GlobalTensor<int8_t> gQs;
     AscendC::GlobalTensor<float>  gC;
-    gA.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(static_cast<uintptr_t>(p.A_f32)), static_cast<uint64_t>(M) * K);
-    gQs.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(static_cast<uintptr_t>(p.B_qs_i8)),
+    gA.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(static_cast<uintptr_t>(p.A)), static_cast<uint64_t>(M) * K);
+    gQs.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(static_cast<uintptr_t>(p.B_qs)),
                         static_cast<uint64_t>(total_steps) * kSlabElems);
-    gSc.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(static_cast<uintptr_t>(p.B_scales_f16)),
+    gSc.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(static_cast<uintptr_t>(p.B_scales)),
                         static_cast<uint64_t>(total_steps) * 4096u);
-    gC.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.C_f32)), static_cast<uint64_t>(M) * N);
+    gC.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.C)), static_cast<uint64_t>(M) * N);
 
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::A1> bufA1;
