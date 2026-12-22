@@ -115,6 +115,7 @@ asckit_add_kernel(
     SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/core/norm.cpp"
     ENTRIES
         asckit_k_rms_norm_f32
+        asckit_k_l2_norm_f32
         asckit_k_add_rms_norm_f32
         asckit_k_layer_norm_f32
 )
@@ -157,6 +158,7 @@ asckit_add_kernel(
     ENTRIES
         asckit_k_gemv_q4_0_i4nz
         asckit_k_gemv_q4_0_i4nz_multi
+        asckit_k_gemv_q4_0_i4nz_id
         asckit_k_dequant_q4_0_i4nz_to_f16
 )
 
@@ -199,6 +201,20 @@ asckit_add_kernel(
     SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/llm/flash_attn.cpp"
     ENTRIES
         asckit_k_flash_attn_f16kv
+)
+
+asckit_add_kernel(
+    NAME ssm_conv
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/llm/ssm_conv.cpp"
+    ENTRIES
+        asckit_k_ssm_conv_f32
+)
+
+asckit_add_kernel(
+    NAME gated_delta_net
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/llm/gated_delta_net.cpp"
+    ENTRIES
+        asckit_k_gated_delta_net_f32
 )
 
 asckit_finalize_kernels(

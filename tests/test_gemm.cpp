@@ -822,4 +822,92 @@ TEST_F(AsckitFixture, FusedQ4AndQ8PrefillGemmAndMultiGemv) {
         }
     }
 }
+
+TEST_F(AsckitFixture, Q4I4NzMulMatIdSharedDownAndSkip) {
+    constexpr int64_t N = 256, K = 1024, n_expert = 6, n_used = 4, n_tokens = 2;
+    const size_t qs_per_exp = static_cast<size_t>(N * K / 2);
+    const size_t sc_per_exp = static_cast<size_t>(N * K / 32);
+    const size_t n_blocks_k = static_cast<size_t>(K / 32);
+
+    std::vector<uint8_t>    hQs(n_expert * qs_per_exp);
+    std::vector<aclFloat16> hSc(n_expert * sc_per_exp);
+    std::vector<std::vector<float>> hB_deq(n_expert, std::vector<float>(static_cast<size_t>(N * K)));
+
+    for (int64_t e = 0; e < n_expert; ++e) {
+        auto hQ4  = asckit::test::gen_uniform_i8(static_cast<size_t>(N * K), 0, 15, 920 + static_cast<int>(e));
+        auto hScH = asckit::test::gen_uniform_f16(sc_per_exp, 0.01f, 0.06f, 940 + static_cast<int>(e));
+        std::vector<uint8_t> aos(sc_per_exp * 18);
+        for (int64_t n = 0; n < N; ++n) {
+            for (size_t b = 0; b < n_blocks_k; ++b) {
+                uint8_t* blk = aos.data() + (static_cast<size_t>(n) * n_blocks_k + b) * 18;
+                const aclFloat16 d = hScH[static_cast<size_t>(n) * n_blocks_k + b];
+                std::memcpy(blk, &d, 2);
+                const float sf = aclFloat16ToFloat(d);
+                const size_t base = static_cast<size_t>(n * K) + b * 32;
+                for (size_t j = 0; j < 16; ++j) {
+                    blk[2 + j] = static_cast<uint8_t>((hQ4[base + j] & 0x0F) | ((hQ4[base + j + 16] & 0x0F) << 4));
+                }
+                for (int i = 0; i < 32; ++i) {
+                    hB_deq[e][base + i] = static_cast<float>(static_cast<int>(hQ4[base + i]) - 8) * sf;
+                }
+            }
+        }
+        ASSERT_EQ(asckit_ggml_pack_q4_i4nz(N, K, aos.data(),
+                                           hQs.data() + static_cast<size_t>(e) * qs_per_exp,
+                                           hSc.data() + static_cast<size_t>(e) * sc_per_exp),
+                  ASCKIT_OK);
+    }
+
+    asckit::test::GuardedBuffer<uint8_t>    dQs(hQs.size());
+    asckit::test::GuardedBuffer<aclFloat16> dSc(hSc.size());
+    dQs.upload(hQs);
+    dSc.upload(hSc);
+
+    // Includes repeated expert id (2, 2) and -1 skip sentinel.
+    const std::vector<int32_t> hIds = { 3, -1, 2, 2,  0, 5, -1, 1 };
+    asckit::test::GuardedBuffer<int32_t> dIds(hIds.size());
+    dIds.upload(hIds);
+
+    for (int64_t n_b : { int64_t{1}, n_used }) {
+        const size_t sA = static_cast<size_t>(n_tokens * n_b * K);
+        const size_t sC = static_cast<size_t>(n_tokens * n_used * N);
+        auto hA = asckit::test::gen_uniform_f32(sA, -1.0f, 1.0f, 960 + static_cast<int>(n_b));
+        asckit::test::GuardedBuffer<float> dA(sA), dC(sC);
+        dA.upload(hA);
+
+        ASSERT_EQ(asckit_quant_gemv_q4_i4nz_id(
+                      ctx(), N, K, n_expert, n_used, n_b, n_tokens,
+                      dA.data(), dQs.data(), qs_per_exp, dSc.data(), sc_per_exp,
+                      dIds.data(), dC.data()),
+                  ASCKIT_OK) << asckit_ctx_get_last_error(ctx());
+        sync();
+        dC.check_guards();
+
+        auto got = dC.download();
+        for (int64_t t = 0; t < n_tokens; ++t) {
+            for (int64_t slot = 0; slot < n_used; ++slot) {
+                const int64_t job = t * n_used + slot;
+                const int32_t eid = hIds[static_cast<size_t>(job)];
+                const float* got_row = got.data() + static_cast<size_t>(job * N);
+                if (eid < 0) {
+                    for (int64_t n = 0; n < N; ++n) {
+                        ASSERT_EQ(got_row[n], 0.0f) << "skip slot not zero at job=" << job << " n=" << n;
+                    }
+                } else {
+                    const int64_t a_row = t * n_b + (n_b == 1 ? 0 : slot);
+                    std::vector<float> a_vec(hA.begin() + a_row * K, hA.begin() + (a_row + 1) * K);
+                    auto ref = asckit::test::ref_gemm(a_vec, hB_deq[eid], {}, 1, N, K, false, true);
+                    double dot = 0.0, nr = 0.0, ng = 0.0;
+                    for (int64_t n = 0; n < N; ++n) {
+                        dot += double(ref[n]) * double(got_row[n]);
+                        nr  += double(ref[n]) * double(ref[n]);
+                        ng  += double(got_row[n]) * double(got_row[n]);
+                    }
+                    const double cos = dot / (std::sqrt(nr) * std::sqrt(ng) + 1e-12);
+                    EXPECT_GT(cos, 0.9999) << "n_b=" << n_b << " job=" << job << " eid=" << eid;
+                }
+            }
+        }
+    }
+}
 #endif  // ASCKIT_WITH_GGML_ADAPTER

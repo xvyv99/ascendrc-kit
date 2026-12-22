@@ -330,4 +330,159 @@ TEST_F(LlmOpsTest, RmsNormRopeF32) {
     }
 }
 
+TEST_F(LlmOpsTest, SsmConvF32DecodePrefillAndGeneric) {
+    struct Case { int64_t d_conv, d_inner, n_t, n_s; const char* name; };
+    for (const auto& tc : { Case{4, 256, 1,  1, "d4_dec"},
+                            Case{4, 133, 1,  2, "d4_dec_odd"},
+                            Case{4, 128, 16, 2, "d4_pref16"},
+                            Case{4, 64,  80, 1, "d4_pref80"},
+                            Case{3, 47,  7,  2, "d3_generic"} }) {
+        const int64_t ncs = tc.d_conv - 1 + tc.n_t;
+        const size_t sSx  = static_cast<size_t>(tc.n_s * tc.d_inner * ncs);
+        const size_t sC   = static_cast<size_t>(tc.d_inner * tc.d_conv);
+        const size_t sDst = static_cast<size_t>(tc.n_s * tc.n_t * tc.d_inner);
+
+        auto hSx = asckit::test::gen_uniform_f32(sSx, -2.0f, 2.0f, 1501);
+        auto hC  = asckit::test::gen_uniform_f32(sC,  -1.0f, 1.0f, 1502);
+
+        std::vector<float> ref(sDst, 0.0f);
+        for (int64_t s = 0; s < tc.n_s; ++s) {
+            for (int64_t t = 0; t < tc.n_t; ++t) {
+                for (int64_t r = 0; r < tc.d_inner; ++r) {
+                    float acc = 0.0f;
+                    for (int64_t k = 0; k < tc.d_conv; ++k) {
+                        acc += hSx[((s * tc.d_inner + r) * ncs) + t + k] * hC[r * tc.d_conv + k];
+                    }
+                    ref[(s * tc.n_t + t) * tc.d_inner + r] = acc;
+                }
+            }
+        }
+
+        asckit::test::GuardedBuffer<float> dSx(sSx), dC(sC), dDst(sDst);
+        dSx.upload(hSx);
+        dC.upload(hC);
+        ASSERT_EQ(asckit_llm_ssm_conv_f32(ctx(), tc.d_conv, tc.d_inner, tc.n_t, tc.n_s,
+                                          dSx.data(), dC.data(), dDst.data()),
+                  ASCKIT_OK) << asckit_ctx_get_last_error(ctx());
+        sync();
+        dDst.check_guards();
+        asckit::test::expect_allclose(ref.data(), dDst.download().data(), sDst, 1e-5, 1e-5, tc.name);
+    }
+}
+
+TEST_F(LlmOpsTest, GatedDeltaNetF32ScalarKdaAndGeneric) {
+    struct Case {
+        int64_t S_v, H_q, H_k, H_v, n_tokens, n_seqs, K_snap;
+        bool kda;
+        const char* name;
+    };
+    for (const auto& tc : { Case{128, 2, 2, 4, 1,  1, 1, false, "d128_dec_scalar"},
+                            Case{128, 2, 2, 4, 12, 2, 3, false, "d128_pref12_snap3"},
+                            Case{128, 4, 2, 4, 6,  1, 1, true,  "d128_kda_vec"},
+                            Case{32,  2, 2, 4, 5,  2, 2, false, "d32_generic_scalar"},
+                            Case{32,  2, 2, 4, 4,  1, 1, true,  "d32_generic_kda"} }) {
+        const int64_t S = tc.S_v;
+        const int64_t S2 = S * S;
+        const size_t sQ = static_cast<size_t>(tc.n_seqs * tc.n_tokens * tc.H_q * S);
+        const size_t sK = static_cast<size_t>(tc.n_seqs * tc.n_tokens * tc.H_k * S);
+        const size_t sV = static_cast<size_t>(tc.n_seqs * tc.n_tokens * tc.H_v * S);
+        const int64_t g_dim = tc.kda ? S : 1;
+        const size_t sG = static_cast<size_t>(tc.n_seqs * tc.n_tokens * tc.H_v * g_dim);
+        const size_t sB = static_cast<size_t>(tc.n_seqs * tc.n_tokens * tc.H_v);
+        const size_t sS = static_cast<size_t>(tc.n_seqs * tc.H_v * S2);
+        const size_t sOutS = sS * static_cast<size_t>(tc.K_snap);
+
+        auto hQ = asckit::test::gen_uniform_f32(sQ, -0.3f, 0.3f, 1601);
+        auto hK = asckit::test::gen_uniform_f32(sK, -0.3f, 0.3f, 1602);
+        auto hV = asckit::test::gen_uniform_f32(sV, -0.5f, 0.5f, 1603);
+        auto hG = asckit::test::gen_uniform_f32(sG, -1.5f, -0.05f, 1604);
+        auto hB = asckit::test::gen_uniform_f32(sB,  0.05f, 0.9f, 1605);
+        auto hS = asckit::test::gen_uniform_f32(sS, -0.2f, 0.2f, 1606);
+
+        const float scale = 1.0f / std::sqrt(static_cast<float>(S));
+        const int64_t q_nb1 = S, q_nb2 = tc.H_q * S, q_nb3 = tc.n_tokens * q_nb2;
+        const int64_t k_nb1 = S, k_nb2 = tc.H_k * S, k_nb3 = tc.n_tokens * k_nb2;
+        const int64_t v_nb1 = S, v_nb2 = tc.H_v * S, v_nb3 = tc.n_tokens * v_nb2;
+        const int64_t g_nb1 = g_dim, g_nb2 = tc.H_v * g_dim, g_nb3 = tc.n_tokens * g_nb2;
+        const int64_t b_nb1 = 1, b_nb2 = tc.H_v, b_nb3 = tc.n_tokens * b_nb2;
+        const int64_t state_seq_stride = tc.H_v * S2;
+
+        // Exact FP64 CPU reference matching ggml_compute_forward_gated_delta_net_one_chunk.
+        std::vector<float> refA(sV, 0.0f);
+        std::vector<float> refS(sOutS, 0.0f);
+        for (int64_t iv3 = 0; iv3 < tc.n_seqs; ++iv3) {
+            for (int64_t iv1 = 0; iv1 < tc.H_v; ++iv1) {
+                const int64_t iq1 = iv1 % tc.H_q;
+                const int64_t ik1 = iv1 % tc.H_k;
+                std::vector<double> M(static_cast<size_t>(S2));
+                const size_t s_in_off = static_cast<size_t>(iv3 * state_seq_stride + iv1 * S2);
+                for (int64_t idx = 0; idx < S2; ++idx) M[idx] = hS[s_in_off + idx];
+
+                for (int64_t t = 0; t < tc.n_tokens; ++t) {
+                    const size_t qo = static_cast<size_t>(iv3 * q_nb3 + t * q_nb2 + iq1 * q_nb1);
+                    const size_t ko = static_cast<size_t>(iv3 * k_nb3 + t * k_nb2 + ik1 * k_nb1);
+                    const size_t vo = static_cast<size_t>(iv3 * v_nb3 + t * v_nb2 + iv1 * v_nb1);
+                    const size_t go = static_cast<size_t>(iv3 * g_nb3 + t * g_nb2 + iv1 * g_nb1);
+                    const size_t bo = static_cast<size_t>(iv3 * b_nb3 + t * b_nb2 + iv1 * b_nb1);
+                    const double beta = hB[bo];
+
+                    if (tc.kda) {
+                        for (int64_t i = 0; i < S; ++i) {
+                            const double d = std::exp(static_cast<double>(hG[go + i]));
+                            for (int64_t j = 0; j < S; ++j) M[j * S + i] *= d;
+                        }
+                    } else {
+                        const double d = std::exp(static_cast<double>(hG[go]));
+                        for (int64_t idx = 0; idx < S2; ++idx) M[idx] *= d;
+                    }
+                    std::vector<double> delta(static_cast<size_t>(S));
+                    for (int64_t j = 0; j < S; ++j) {
+                        double sum = 0.0;
+                        for (int64_t i = 0; i < S; ++i) sum += M[j * S + i] * hK[ko + i];
+                        delta[j] = (double(hV[vo + j]) - sum) * beta;
+                    }
+                    for (int64_t j = 0; j < S; ++j) {
+                        for (int64_t i = 0; i < S; ++i) M[j * S + i] += hK[ko + i] * delta[j];
+                    }
+                    const size_t oo = static_cast<size_t>((iv3 * tc.n_tokens * tc.H_v + t * tc.H_v + iv1) * S);
+                    for (int64_t j = 0; j < S; ++j) {
+                        double out = 0.0;
+                        for (int64_t i = 0; i < S; ++i) out += M[j * S + i] * hQ[qo + i];
+                        refA[oo + j] = static_cast<float>(out * scale);
+                    }
+                    const int64_t slot = tc.n_tokens - 1 - t;
+                    if (slot >= 0 && slot < tc.K_snap) {
+                        const size_t so = static_cast<size_t>(slot) * sS + static_cast<size_t>((iv3 * tc.H_v + iv1) * S2);
+                        for (int64_t idx = 0; idx < S2; ++idx) refS[so + idx] = static_cast<float>(M[idx]);
+                    }
+                }
+            }
+        }
+
+        asckit::test::GuardedBuffer<float> dQ(sQ), dK(sK), dV(sV), dG(sG), dB(sB), dS(sS), dOutA(sV), dOutS(sOutS);
+        dQ.upload(hQ); dK.upload(hK); dV.upload(hV); dG.upload(hG); dB.upload(hB); dS.upload(hS);
+        if (tc.K_snap > tc.n_tokens) {
+            std::vector<float> zeros(sOutS, 0.0f);
+            dOutS.upload(zeros);
+        }
+
+        ASSERT_EQ(asckit_llm_gated_delta_net_f32(
+                      ctx(), S, tc.H_q, tc.H_k, tc.H_v, tc.n_tokens, tc.n_seqs, 1, 1,
+                      tc.kda ? 1 : 0, tc.K_snap, scale,
+                      dQ.data(), q_nb1, q_nb2, q_nb3,
+                      dK.data(), k_nb1, k_nb2, k_nb3,
+                      dV.data(), v_nb1, v_nb2, v_nb3,
+                      dG.data(), g_nb1, g_nb2, g_nb3,
+                      dB.data(), b_nb1, b_nb2, b_nb3,
+                      dS.data(), state_seq_stride,
+                      dOutA.data(), dOutS.data()),
+                  ASCKIT_OK) << asckit_ctx_get_last_error(ctx());
+        sync();
+        dOutA.check_guards();
+        dOutS.check_guards();
+        asckit::test::expect_allclose(refA.data(), dOutA.download().data(), sV, 5e-4, 5e-4, tc.name);
+        asckit::test::expect_allclose(refS.data(), dOutS.download().data(), sOutS, 5e-4, 5e-4, tc.name);
+    }
+}
+
 }  // namespace

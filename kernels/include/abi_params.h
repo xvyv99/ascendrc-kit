@@ -66,6 +66,62 @@ typedef struct asckit_q4_multi_params {
     uint32_t reserved[2];
 } asckit_q4_multi_params_t;
 
+typedef struct asckit_q4_id_params {
+    uint64_t A_f32;         // [n_tokens, n_b, K]
+    uint64_t B_qs_base;     // expert base pointer
+    uint64_t B_sc_base;     // expert scales base pointer
+    uint64_t ids;           // [n_tokens, n_used] int32 (-1 skips slot & zeros C)
+    uint64_t C_f32;         // [n_tokens, n_used, N]
+    uint64_t b_qs_stride;   // bytes per expert slice
+    uint64_t b_sc_stride;   // half elements per expert slice
+    uint32_t N;
+    uint32_t K;
+    uint32_t n_expert;
+    uint32_t n_used;
+    uint32_t n_b;           // 1 (shared A) or n_used (per-slot A)
+    uint32_t n_tokens;
+} asckit_q4_id_params_t;
+
+typedef struct asckit_ssm_conv_params {
+    uint64_t sx;            // [d_conv - 1 + n_t, d_inner, n_s] float32
+    uint64_t c;             // [d_conv, d_inner] float32
+    uint64_t dst;           // [d_inner, n_t, n_s] float32
+    uint32_t d_conv;
+    uint32_t d_inner;
+    uint32_t n_t;
+    uint32_t n_s;
+} asckit_ssm_conv_params_t;
+
+typedef struct asckit_gdn_params {
+    uint64_t q;
+    uint64_t k;
+    uint64_t v;
+    uint64_t g;
+    uint64_t beta;
+    uint64_t state;         // [S_v, S_v, H_v, n_seqs] float32
+    uint64_t out_attn;      // [S_v, H_v, n_tokens, n_seqs] float32
+    uint64_t out_state;     // [S_v, S_v, H_v, n_seqs, K_snap] float32
+    uint32_t S_v;
+    uint32_t H_q;
+    uint32_t H_k;
+    uint32_t H_v;
+    uint32_t n_tokens;
+    uint32_t n_seqs;
+    uint32_t rq3;           // n_seqs / q_n_seqs
+    uint32_t rk3;           // n_seqs / k_n_seqs
+    uint32_t g_is_vec;      // 0: scalar [1,H,T,S], 1: KDA vector [S_v,H,T,S]
+    uint32_t K_snap;        // >= 1
+    float    scale;         // 1 / sqrt(S_v)
+    uint32_t reserved;
+    // Element strides
+    uint64_t q_nb1, q_nb2, q_nb3;
+    uint64_t k_nb1, k_nb2, k_nb3;
+    uint64_t v_nb1, v_nb2, v_nb3;
+    uint64_t g_nb1, g_nb2, g_nb3;
+    uint64_t b_nb1, b_nb2, b_nb3;
+    uint64_t state_seq_stride;
+} asckit_gdn_params_t;
+
 typedef struct asckit_ewise_params {
     uint64_t a;
     uint64_t b;
@@ -210,6 +266,9 @@ ASCKIT_CHECK_ABI(asckit_gemm_params_t);
 ASCKIT_CHECK_ABI(asckit_gqa_gemv_params_t);
 ASCKIT_CHECK_ABI(asckit_quant_gemm_params_t);
 ASCKIT_CHECK_ABI(asckit_q4_multi_params_t);
+ASCKIT_CHECK_ABI(asckit_q4_id_params_t);
+ASCKIT_CHECK_ABI(asckit_ssm_conv_params_t);
+ASCKIT_CHECK_ABI(asckit_gdn_params_t);
 ASCKIT_CHECK_ABI(asckit_ewise_params_t);
 ASCKIT_CHECK_ABI(asckit_act_params_t);
 ASCKIT_CHECK_ABI(asckit_norm_params_t);

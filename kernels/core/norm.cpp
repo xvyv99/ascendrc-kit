@@ -412,6 +412,136 @@ extern "C" __global__ __aicore__ void asckit_k_add_rms_norm_f32(asckit_norm_para
     rms_norm_impl<true>(p);
 }
 
+// Row-wise L2 normalization (GGML_OP_L2_NORM, FP32):
+//   dst[r, c] = x[r, c] / max(sqrt(sum_j x[r, j]^2), eps)
+extern "C" __global__ __aicore__ void asckit_k_l2_norm_f32(asckit_norm_params_t p) {
+    const uint32_t rows = p.rows;
+    const uint32_t cols = p.cols;
+    if (rows == 0u || cols == 0u) return;
+
+    const float eps  = p.eps;
+    const float eps2 = eps * eps;
+    const uint64_t total = static_cast<uint64_t>(rows) * cols;
+
+    AscendC::GlobalTensor<float> gX, gOut;
+    gX.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.x)), total);
+    gOut.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.out_norm)), total);
+
+    constexpr uint32_t kChunk = 4096u;
+    AscendC::TPipe pipe;
+
+    // Fast batched power-of-2 path (e.g. cols == 128 in Qwen3.5/Qwen4 GDN q/k norm!).
+    if (is_pow2_ge64(cols)) {
+        const uint32_t kTileElems = 8192u;
+        const uint32_t rn_max = (kTileElems / cols > 255u) ? 255u : (kTileElems / cols);
+        AscendC::TBuf<AscendC::TPosition::VECCALC> bX, bSq, bA, bB, bSc, bT1, bT2;
+        pipe.InitBuffer(bX,  kTileElems * sizeof(float));
+        pipe.InitBuffer(bSq, kTileElems * sizeof(float));
+        pipe.InitBuffer(bA,  2048u * sizeof(float));
+        pipe.InitBuffer(bB,  2048u * sizeof(float));
+        pipe.InitBuffer(bSc, 256u * sizeof(float));
+        pipe.InitBuffer(bT1, 256u * sizeof(float));
+        pipe.InitBuffer(bT2, 256u * sizeof(float));
+        auto ubX   = bX.Get<float>();
+        auto ubSq  = bSq.Get<float>();
+        auto ubA   = bA.Get<float>();
+        auto ubB   = bB.Get<float>();
+        auto ubSc  = bSc.Get<float>();
+        auto ubT1  = bT1.Get<float>();
+        auto ubT2  = bT2.Get<float>();
+
+        for (uint32_t r0 = 0u; r0 < rows; r0 += rn_max) {
+            const uint32_t rn = (rows - r0 < rn_max) ? (rows - r0) : rn_max;
+            const uint32_t n  = rn * cols;
+            const uint64_t off = static_cast<uint64_t>(r0) * cols;
+            AscendC::DataCopy(ubX, gX[off], n);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            AscendC::Mul(ubSq, ubX, ubX, n);
+            AscendC::PipeBarrier<PIPE_V>();
+            sum_rows_pow2_f32(ubSc, ubSq, ubA, ubB, rn, cols);
+            const uint32_t rpad = asckit::hw::align_up_u32(rn, 64u);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            for (uint32_t r = 0u; r < rn; ++r) {
+                const float v = ubSc.GetValue(r);
+                ubA.SetValue(r, (v > eps2) ? v : eps2);
+            }
+            AscendC::PipeBarrier<PIPE_ALL>();
+            asckit::vec::rsqrt_nr_f32(ubSc, ubA, ubT1, ubT2, rpad);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            if (eps2 == 0.0f) {
+                for (uint32_t r = 0u; r < rn; ++r) {
+                    if (ubA.GetValue(r) == 0.0f) ubSc.SetValue(r, 0.0f);
+                }
+                AscendC::PipeBarrier<PIPE_ALL>();
+            }
+            asckit::vec::mul_row_brc_pow2_f32(ubX, ubX, ubSc, cols, rn);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            AscendC::DataCopy(gOut[off], ubX, n);
+            AscendC::PipeBarrier<PIPE_ALL>();
+        }
+        return;
+    }
+
+    // General path: any rows, any cols.
+    AscendC::TBuf<AscendC::TPosition::VECCALC> bX, bSq, bRedA, bRedB, bInvS, bT1, bT2;
+    pipe.InitBuffer(bX,    kChunk * sizeof(float));
+    pipe.InitBuffer(bSq,   kChunk * sizeof(float));
+    pipe.InitBuffer(bRedA, 512u * sizeof(float));
+    pipe.InitBuffer(bRedB, 512u * sizeof(float));
+    pipe.InitBuffer(bInvS, 64u * sizeof(float));
+    pipe.InitBuffer(bT1,   64u * sizeof(float));
+    pipe.InitBuffer(bT2,   64u * sizeof(float));
+    auto ubX    = bX.Get<float>();
+    auto ubSq   = bSq.Get<float>();
+    auto ubRedA = bRedA.Get<float>();
+    auto ubRedB = bRedB.Get<float>();
+    auto ubInvS = bInvS.Get<float>();
+    auto ubT1   = bT1.Get<float>();
+    auto ubT2   = bT2.Get<float>();
+
+    for (uint32_t r = 0u; r < rows; ++r) {
+        const uint64_t row_off = static_cast<uint64_t>(r) * cols;
+        float sum_sq = 0.0f;
+        for (uint32_t c0 = 0u; c0 < cols; c0 += kChunk) {
+            const uint32_t cnt  = (cols - c0 < kChunk) ? (cols - c0) : kChunk;
+            const uint32_t cpad = asckit::hw::align_up_u32(cnt, 64u);
+            AscendC::Duplicate(ubX, 0.0f, cpad);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            load_f32(ubX, gX, row_off + c0, cnt);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            const uint32_t blk_end = asckit::hw::align_up_u32(cnt, 8u);
+            if (cnt < blk_end) {
+                for (uint32_t i = cnt; i < blk_end; ++i) {
+                    ubX.SetValue(i, 0.0f);
+                }
+                AscendC::PipeBarrier<PIPE_ALL>();
+            }
+            AscendC::Mul(ubSq, ubX, ubX, cpad);
+            AscendC::PipeBarrier<PIPE_V>();
+            sum_sq += sum_row_f32(ubSq, ubRedA, ubRedB, cpad);
+        }
+        const float denom2 = (sum_sq > eps2) ? sum_sq : eps2;
+        float scale = 0.0f;
+        if (denom2 > 0.0f) {
+            ubRedA.SetValue(0, denom2);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            asckit::vec::rsqrt_nr_f32(ubInvS, ubRedA, ubT1, ubT2, 64u);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            scale = ubInvS.GetValue(0);
+        }
+        for (uint32_t c0 = 0u; c0 < cols; c0 += kChunk) {
+            const uint32_t cnt  = (cols - c0 < kChunk) ? (cols - c0) : kChunk;
+            const uint32_t cpad = asckit::hw::align_up_u32(cnt, 64u);
+            load_f32(ubX, gX, row_off + c0, cnt);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            AscendC::Muls(ubSq, ubX, scale, cpad);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            store_f32(gOut, row_off + c0, ubSq, cnt);
+            AscendC::PipeBarrier<PIPE_ALL>();
+        }
+    }
+}
+
 extern "C" __global__ __aicore__ void asckit_k_layer_norm_f32(asckit_norm_params_t p) {
     const uint32_t rows = p.rows;
     const uint32_t cols = p.cols;

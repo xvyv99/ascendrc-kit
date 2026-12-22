@@ -226,6 +226,13 @@ ASCKIT_API asckit_status_t asckit_core_rms_norm_f32(asckit_ctx_t ctx,
                                                     float*       dst,
                                                     float        eps);
 
+ASCKIT_API asckit_status_t asckit_core_l2_norm_f32(asckit_ctx_t ctx,
+                                                   int64_t      rows,
+                                                   int64_t      cols,
+                                                   const float* x,
+                                                   float*       dst,
+                                                   float        eps);
+
 ASCKIT_API asckit_status_t asckit_core_layer_norm_f32(asckit_ctx_t ctx,
                                                       int64_t      rows,
                                                       int64_t      cols,

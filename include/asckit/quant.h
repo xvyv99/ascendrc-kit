@@ -75,6 +75,26 @@ ASCKIT_API asckit_status_t asckit_quant_gemv_q4_i4nz_multi(asckit_ctx_t         
                                                            const aclFloat16* const* B_scales_list,
                                                            float* const*            C_f32_list);
 
+/* Indexed MoE Q4_0 i4nz-slab1024 GEMV (single launch across all tokens & active experts).
+ *   A_f32: [n_tokens, n_b, K] (n_b == 1 for shared gate/up, or n_b == n_used for down)
+ *   ids:   [n_tokens, n_used] INT32 (-1 skips slot and zeros output row)
+ *   C_f32: [n_tokens, n_used, N]
+ */
+ASCKIT_API asckit_status_t asckit_quant_gemv_q4_i4nz_id(asckit_ctx_t      ctx,
+                                                        int64_t           N,
+                                                        int64_t           K,
+                                                        int64_t           n_expert,
+                                                        int64_t           n_used,
+                                                        int64_t           n_b,
+                                                        int64_t           n_tokens,
+                                                        const float*      A_f32,
+                                                        const uint8_t*    B_qs_base,
+                                                        size_t            b_qs_stride_bytes,
+                                                        const aclFloat16* B_scales_base,
+                                                        size_t            b_sc_stride_elems,
+                                                        const int32_t*    ids_i32,
+                                                        float*            C_f32);
+
 /* Fused on-chip dequant + FP16 Cube prefill GEMM (M % 128 == 0, N % 128 == 0, K % 1024 == 0). */
 ASCKIT_API asckit_status_t asckit_quant_gemm_q4_i4nz_f16(asckit_ctx_t      ctx,
                                                          int64_t           M,

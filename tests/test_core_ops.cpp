@@ -355,6 +355,31 @@ TEST_F(CoreOpsTest, RmsNormAndAddRmsNormF32) {
     }
 }
 
+TEST_F(CoreOpsTest, L2NormF32) {
+    const float eps = 1e-6f;
+    for (int64_t cols : { 16LL, 63LL, 64LL, 128LL, 1024LL }) {
+        const int64_t rows = 5;
+        const size_t n = static_cast<size_t>(rows * cols);
+        auto hX = asckit::test::gen_uniform_f32(n, -2.0f, 2.0f, 941);
+        for (int64_t c = 0; c < cols; ++c) hX[c] = 0.0f;  // row 0 all zeros edge case
+        asckit::test::GuardedBuffer<float> dX(n), dO(n);
+        dX.upload(hX);
+
+        std::vector<float> ref(n);
+        for (int64_t r = 0; r < rows; ++r) {
+            double ss = 0.0;
+            for (int64_t c = 0; c < cols; ++c) ss += double(hX[r * cols + c]) * double(hX[r * cols + c]);
+            const float inv = 1.0f / std::max(std::sqrt(static_cast<float>(ss)), eps);
+            for (int64_t c = 0; c < cols; ++c) ref[r * cols + c] = hX[r * cols + c] * inv;
+        }
+        ASSERT_EQ(asckit_core_l2_norm_f32(ctx(), rows, cols, dX.data(), dO.data(), eps), ASCKIT_OK)
+            << asckit_ctx_get_last_error(ctx());
+        sync();
+        dO.check_guards();
+        asckit::test::expect_allclose(ref.data(), dO.download().data(), n, 1e-5, 1e-5, "l2_norm_f32");
+    }
+}
+
 TEST_F(CoreOpsTest, LayerNormF32) {
     const float eps = 1e-5f;
     for (int64_t cols : { 63LL, 128LL, 1024LL, 4096LL, 8192LL }) {

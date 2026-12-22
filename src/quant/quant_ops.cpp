@@ -184,6 +184,50 @@ ASCKIT_API asckit_status_t asckit_quant_gemv_q4_i4nz_multi(asckit_ctx_t         
     return launch_bundle(ctx, "gemv_q4", "asckit_k_gemv_q4_0_i4nz_multi", &p, sizeof(p));
 }
 
+ASCKIT_API asckit_status_t asckit_quant_gemv_q4_i4nz_id(asckit_ctx_t      ctx,
+                                                        int64_t           N,
+                                                        int64_t           K,
+                                                        int64_t           n_expert,
+                                                        int64_t           n_used,
+                                                        int64_t           n_b,
+                                                        int64_t           n_tokens,
+                                                        const float*      A_f32,
+                                                        const uint8_t*    B_qs_base,
+                                                        size_t            b_qs_stride_bytes,
+                                                        const aclFloat16* B_scales_base,
+                                                        size_t            b_sc_stride_elems,
+                                                        const int32_t*    ids_i32,
+                                                        float*            C_f32) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (A_f32 == nullptr || B_qs_base == nullptr || B_scales_base == nullptr ||
+        ids_i32 == nullptr || C_f32 == nullptr ||
+        N <= 0 || (N % 128) != 0 || K <= 0 || (K % 1024) != 0 || K > 8192 ||
+        n_expert <= 0 || n_used <= 0 || n_tokens <= 0 ||
+        (n_b != 1 && n_b != n_used) ||
+        b_qs_stride_bytes < static_cast<size_t>((N * K) / 2) ||
+        (b_qs_stride_bytes % 2) != 0 ||
+        b_sc_stride_elems < static_cast<size_t>((N * K) / 32)) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_quant_gemv_q4_i4nz_id: invalid argument");
+    }
+
+    asckit_q4_id_params_t p{};
+    p.A_f32       = dev_addr(A_f32);
+    p.B_qs_base   = dev_addr(B_qs_base);
+    p.B_sc_base   = dev_addr(B_scales_base);
+    p.ids         = dev_addr(ids_i32);
+    p.C_f32       = dev_addr(C_f32);
+    p.b_qs_stride = static_cast<uint64_t>(b_qs_stride_bytes);
+    p.b_sc_stride = static_cast<uint64_t>(b_sc_stride_elems);
+    p.N           = static_cast<uint32_t>(N);
+    p.K           = static_cast<uint32_t>(K);
+    p.n_expert    = static_cast<uint32_t>(n_expert);
+    p.n_used      = static_cast<uint32_t>(n_used);
+    p.n_b         = static_cast<uint32_t>(n_b);
+    p.n_tokens    = static_cast<uint32_t>(n_tokens);
+    return launch_bundle(ctx, "gemv_q4", "asckit_k_gemv_q4_0_i4nz_id", &p, sizeof(p));
+}
+
 ASCKIT_API asckit_status_t asckit_quant_gemm_q4_i4nz_f16(asckit_ctx_t      ctx,
                                                          int64_t           M,
                                                          int64_t           N,

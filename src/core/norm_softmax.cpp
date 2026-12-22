@@ -36,6 +36,28 @@ ASCKIT_API asckit_status_t asckit_core_rms_norm_f32(asckit_ctx_t ctx,
     return launch_bundle(ctx, "norm", "asckit_k_rms_norm_f32", &p, sizeof(p));
 }
 
+ASCKIT_API asckit_status_t asckit_core_l2_norm_f32(asckit_ctx_t ctx,
+                                                   int64_t      rows,
+                                                   int64_t      cols,
+                                                   const float* x,
+                                                   float*       dst,
+                                                   float        eps) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (x == nullptr || dst == nullptr || !fits_u32(rows) || !fits_u32(cols) || eps < 0.0f) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_core_l2_norm_f32: invalid argument");
+    }
+    if (rows == 0 || cols == 0) return ASCKIT_OK;
+
+    asckit_norm_params_t p{};
+    p.x        = dev_addr(x);
+    p.out_norm = dev_addr(dst);
+    p.rows     = static_cast<uint32_t>(rows);
+    p.cols     = static_cast<uint32_t>(cols);
+    p.eps      = eps;
+    return launch_bundle(ctx, "norm", "asckit_k_l2_norm_f32", &p, sizeof(p));
+}
+
 ASCKIT_API asckit_status_t asckit_core_layer_norm_f32(asckit_ctx_t ctx,
                                                       int64_t      rows,
                                                       int64_t      cols,

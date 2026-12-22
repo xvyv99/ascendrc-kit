@@ -107,6 +107,46 @@ ASCKIT_API asckit_status_t asckit_llm_kv_scatter_t2d_f16(asckit_ctx_t      ctx,
                                                          int64_t           pos0,
                                                          int64_t           row_stride);
 
+/* Causal 1D depthwise conv (GGML_OP_SSM_CONV, FP32):
+ *   sx:  [d_conv - 1 + n_t, d_inner, n_s]
+ *   c:   [d_conv, d_inner]
+ *   dst: [d_inner, n_t, n_s]
+ */
+ASCKIT_API asckit_status_t asckit_llm_ssm_conv_f32(asckit_ctx_t ctx,
+                                                   int64_t      d_conv,
+                                                   int64_t      d_inner,
+                                                   int64_t      n_t,
+                                                   int64_t      n_s,
+                                                   const float* sx,
+                                                   const float* c,
+                                                   float*       dst);
+
+/* Gated DeltaNet / KDA recurrent linear attention (GGML_OP_GATED_DELTA_NET, FP32).
+ * All strides are in float elements. Supports scalar gate (g_is_vec=0) and KDA vector gate
+ * (g_is_vec=1), snapshot slots K_snap >= 1, and head/seq broadcast via H_q/H_k/H_v, rq3/rk3.
+ * Fast UB-resident path: S_v == 128 (general fallback supports any S_v <= 128, S_v % 8 == 0).
+ */
+ASCKIT_API asckit_status_t asckit_llm_gated_delta_net_f32(asckit_ctx_t ctx,
+                                                          int64_t      S_v,
+                                                          int64_t      H_q,
+                                                          int64_t      H_k,
+                                                          int64_t      H_v,
+                                                          int64_t      n_tokens,
+                                                          int64_t      n_seqs,
+                                                          int64_t      rq3,
+                                                          int64_t      rk3,
+                                                          int32_t      g_is_vec,
+                                                          int64_t      K_snap,
+                                                          float        scale,
+                                                          const float* q, int64_t q_nb1, int64_t q_nb2, int64_t q_nb3,
+                                                          const float* k, int64_t k_nb1, int64_t k_nb2, int64_t k_nb3,
+                                                          const float* v, int64_t v_nb1, int64_t v_nb2, int64_t v_nb3,
+                                                          const float* g, int64_t g_nb1, int64_t g_nb2, int64_t g_nb3,
+                                                          const float* beta, int64_t b_nb1, int64_t b_nb2, int64_t b_nb3,
+                                                          const float* state, int64_t state_seq_stride,
+                                                          float*       out_attn,
+                                                          float*       out_state);
+
 #ifdef __cplusplus
 }  /* extern "C" */
 #endif
