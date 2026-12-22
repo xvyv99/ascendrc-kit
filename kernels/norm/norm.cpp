@@ -131,7 +131,7 @@ __aicore__ inline void rms_norm_impl(const asckit_norm_params_t& p) {
         AscendC::TPipe pipe;
         AscendC::TQue<AscendC::QuePosition::VECIN, 2>  qX;
         AscendC::TQue<AscendC::QuePosition::VECOUT, 2> qOut;
-        AscendC::TBuf<AscendC::TPosition::VECCALC> bR, bW, bSq, bTmpA, bTmpB, bSum, bInvS, bT1, bT2;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> bR, bW, bSq, bTmpA, bTmpB, bSum, bInvS, bT1, bT2, bBrcb;
 
         // UB budget at max_el=16384 (64 KB):
         //   FUSED_ADD=false: 2*64K + 64K + 8K + 4K = ~204 KB <= 248 KB (use 8192 for safety).
@@ -152,6 +152,7 @@ __aicore__ inline void rms_norm_impl(const asckit_norm_params_t& p) {
         pipe.InitBuffer(bInvS, srn_pad * sizeof(float));
         pipe.InitBuffer(bT1,   srn_pad * sizeof(float));
         pipe.InitBuffer(bT2,   srn_pad * sizeof(float));
+        pipe.InitBuffer(bBrcb, srn_pad * 8u * sizeof(float));
         if constexpr (FUSED_ADD) {
             pipe.InitBuffer(bR, sel * sizeof(float));
         }
@@ -164,6 +165,8 @@ __aicore__ inline void rms_norm_impl(const asckit_norm_params_t& p) {
         auto ubInvS = bInvS.Get<float>();
         auto ubT1   = bT1.Get<float>();
         auto ubT2   = bT2.Get<float>();
+        auto ubBrcb = bBrcb.Get<float>();
+        const AscendC::BrcbRepeatParams brcb_p(1, 8);
 
         if (has_w) {
             AscendC::DataCopy(ubW, gW[0], cols);
@@ -201,17 +204,41 @@ __aicore__ inline void rms_norm_impl(const asckit_norm_params_t& p) {
             AscendC::Adds(ubSum, ubSum, eps, srn_pad);
             AscendC::PipeBarrier<PIPE_V>();
             asckit::vec::rsqrt_nr_f32(ubInvS, ubSum, ubT1, ubT2, srn_pad);
-            AscendC::PipeBarrier<PIPE_ALL>();
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Brcb(ubBrcb, ubInvS, static_cast<uint8_t>(srn_pad / 8u), brcb_p);
+            AscendC::PipeBarrier<PIPE_V>();
 
             auto lOut = qOut.AllocTensor<float>();
-            for (uint32_t i = 0; i < rn; ++i) {
-                const float rstd = ubInvS.GetValue(i);
-                AscendC::Muls(lOut[i * cols], lX[i * cols], rstd, cols);
-            }
-            if (has_w) {
-                AscendC::PipeBarrier<PIPE_V>();
+            const uint32_t c_chunks = cols / 64u;
+            if (cols <= 1024u) {
+                const AscendC::BinaryRepeatParams bp(1, 1, 0,
+                                                     static_cast<uint8_t>(cols / 8u),
+                                                     static_cast<uint8_t>(cols / 8u), 1);
+                for (uint32_t c = 0; c < c_chunks; ++c) {
+                    AscendC::Mul(lOut[c * 64u], lX[c * 64u], ubBrcb, 64u,
+                                 static_cast<uint8_t>(rn), bp);
+                }
+                if (has_w) {
+                    AscendC::PipeBarrier<PIPE_V>();
+                    const AscendC::BinaryRepeatParams wp(1, 1, 1,
+                                                         static_cast<uint8_t>(cols / 8u),
+                                                         static_cast<uint8_t>(cols / 8u), 0);
+                    for (uint32_t c = 0; c < c_chunks; ++c) {
+                        AscendC::Mul(lOut[c * 64u], lOut[c * 64u], ubW[c * 64u], 64u,
+                                     static_cast<uint8_t>(rn), wp);
+                    }
+                }
+            } else {
+                const AscendC::BinaryRepeatParams bp(1, 1, 0, 8, 8, 0);
                 for (uint32_t i = 0; i < rn; ++i) {
-                    AscendC::Mul(lOut[i * cols], lOut[i * cols], ubW, cols);
+                    AscendC::Mul(lOut[i * cols], lX[i * cols], ubBrcb[i * 8u], 64u,
+                                 static_cast<uint8_t>(c_chunks), bp);
+                }
+                if (has_w) {
+                    AscendC::PipeBarrier<PIPE_V>();
+                    for (uint32_t i = 0; i < rn; ++i) {
+                        AscendC::Mul(lOut[i * cols], lOut[i * cols], ubW, cols);
+                    }
                 }
             }
             qOut.EnQue(lOut);

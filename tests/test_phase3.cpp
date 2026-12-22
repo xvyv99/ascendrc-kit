@@ -771,4 +771,87 @@ TEST_F(Phase3Test, SetRowsTransposedVCacheF16) {
     sync();
 }
 
+TEST_F(Phase3Test, FlashAttnF16Kv) {
+    struct FCase { int64_t N_q, N_kv, H_q, H_kv; bool mask; bool causal; const char* name; };
+    for (const auto& tc : { FCase{128, 128, 16, 8, true,  true,  "fa_prefill_128_causal"},
+                            FCase{17,  45,  16, 8, true,  false, "fa_prefill_17x45_odd"},
+                            FCase{1,   128, 16, 8, true,  false, "fa_decode_1x128_mask"},
+                            FCase{1,   17,  16, 8, false, false, "fa_decode_1x17_nomask"} }) {
+        constexpr int64_t D = 128;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+        const int64_t r2 = tc.H_q / tc.H_kv;
+
+        const size_t sQ = static_cast<size_t>(tc.H_q * tc.N_q * D);
+        const size_t sK = static_cast<size_t>(tc.H_kv * tc.N_kv * D);
+        const size_t sM = static_cast<size_t>(tc.N_q * tc.N_kv);
+        const size_t sO = static_cast<size_t>(tc.N_q * tc.H_q * D);
+
+        auto hQ   = asckit::test::gen_uniform_f32(sQ, -0.5f, 0.5f, 1401);
+        auto hK_h = asckit::test::gen_uniform_f16(sK, -0.5f, 0.5f, 1402);
+        auto hV_h = asckit::test::gen_uniform_f16(sK, -0.5f, 0.5f, 1403);
+        auto hK   = to_f32(hK_h);
+        auto hV   = to_f32(hV_h);
+
+        std::vector<aclFloat16> hM_h(sM, aclFloatToFloat16(0.0f));
+        std::vector<float> hM(sM, 0.0f);
+        if (tc.mask) {
+            for (int64_t q = 0; q < tc.N_q; ++q) {
+                for (int64_t k = 0; k < tc.N_kv; ++k) {
+                    const float mv = (tc.causal && k > q) ? -65504.0f : 0.0f;
+                    hM[static_cast<size_t>(q * tc.N_kv + k)]   = mv;
+                    hM_h[static_cast<size_t>(q * tc.N_kv + k)] = aclFloatToFloat16(mv);
+                }
+            }
+        }
+
+        // Exact FP64 CPU reference; output layout [D, H_q, N_q].
+        std::vector<float> ref(sO, 0.0f);
+        for (int64_t h = 0; h < tc.H_q; ++h) {
+            const int64_t kv = h / r2;
+            for (int64_t q = 0; q < tc.N_q; ++q) {
+                std::vector<double> scores(static_cast<size_t>(tc.N_kv));
+                double mx = -1e30;
+                for (int64_t k = 0; k < tc.N_kv; ++k) {
+                    double acc = 0.0;
+                    for (int64_t d = 0; d < D; ++d) {
+                        acc += double(hQ[(h * tc.N_q + q) * D + d]) * double(hK[(kv * tc.N_kv + k) * D + d]);
+                    }
+                    double s = acc * double(scale) + (tc.mask ? double(hM[q * tc.N_kv + k]) : 0.0);
+                    scores[static_cast<size_t>(k)] = s;
+                    if (s > mx) mx = s;
+                }
+                double sum = 0.0;
+                for (int64_t k = 0; k < tc.N_kv; ++k) {
+                    scores[static_cast<size_t>(k)] = std::exp(scores[static_cast<size_t>(k)] - mx);
+                    sum += scores[static_cast<size_t>(k)];
+                }
+                for (int64_t d = 0; d < D; ++d) {
+                    double out = 0.0;
+                    for (int64_t k = 0; k < tc.N_kv; ++k) {
+                        out += (scores[static_cast<size_t>(k)] / sum) * double(hV[(kv * tc.N_kv + k) * D + d]);
+                    }
+                    ref[(q * tc.H_q + h) * D + d] = static_cast<float>(out);
+                }
+            }
+        }
+
+        asckit::test::GuardedBuffer<float> dQ(sQ), dO(sO);
+        asckit::test::GuardedBuffer<aclFloat16> dK(sK), dV(sK), dM(sM);
+        dQ.upload(hQ); dK.upload(hK_h); dV.upload(hV_h); dM.upload(hM_h);
+
+        ASSERT_EQ(asckit_flash_attn_f16kv(
+                      ctx(), D, tc.N_q, tc.N_kv, tc.H_q, tc.H_kv,
+                      dQ.data(), D, tc.N_q * D,
+                      dK.data(), D, tc.N_kv * D,
+                      dV.data(), D, tc.N_kv * D,
+                      tc.mask ? dM.data() : nullptr, tc.N_kv,
+                      scale, tc.causal ? 1 : 0,
+                      dO.data(), D, tc.H_q * D),
+                  ASCKIT_OK) << asckit_ctx_get_last_error(ctx());
+        sync();
+        dO.check_guards();
+        asckit::test::expect_allclose(ref.data(), dO.download().data(), sO, 3e-3, 3e-3, tc.name);
+    }
+}
+
 }  // namespace

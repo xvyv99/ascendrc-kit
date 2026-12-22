@@ -584,3 +584,76 @@ TEST_F(AsckitFixture, GemvF16BheadGqa) {
         asckit::test::expect_allclose(ref.data(), dC.download().data(), sC, 2e-3, 1e-3, tc.name);
     }
 }
+
+TEST_F(AsckitFixture, Q8I8NzSlab1024RoundtripGemv) {
+    struct QCase { int64_t M, N, K; const char* name; };
+    for (const auto& tc : { QCase{1, 1024, 1024, "q8_i8nz_1x1024x1024"},
+                            QCase{4, 3072, 1024, "q8_i8nz_4x3072x1024"},
+                            QCase{1, 1024, 3072, "q8_i8nz_1x1024x3072"} }) {
+        const size_t sA = static_cast<size_t>(tc.M * tc.K);
+        const size_t sB = static_cast<size_t>(tc.N * tc.K);
+        const size_t sS = sB / 32;
+        const size_t sC = static_cast<size_t>(tc.M * tc.N);
+        const size_t n_blocks_k = static_cast<size_t>(tc.K / 32);
+
+        auto hA   = asckit::test::gen_uniform_f32(sA, -1.0f, 1.0f, 901);
+        auto hQs  = asckit::test::gen_uniform_i8(sB, -100, 100, 911);
+        auto hScH = asckit::test::gen_uniform_f16(sS, 0.002f, 0.02f, 921);
+
+        std::vector<uint8_t> aos(sS * 34);
+        for (int64_t n = 0; n < tc.N; ++n) {
+            for (size_t b = 0; b < n_blocks_k; ++b) {
+                uint8_t* blk = aos.data() + (static_cast<size_t>(n) * n_blocks_k + b) * 34;
+                std::memcpy(blk, &hScH[static_cast<size_t>(n) * n_blocks_k + b], 2);
+                std::memcpy(blk + 2, hQs.data() + static_cast<size_t>(n * tc.K) + b * 32, 32);
+            }
+        }
+
+        std::vector<int8_t>     qs_nz(sB);
+        std::vector<aclFloat16> sc_nz(sS);
+        ASSERT_EQ(asckit_pack_q8_0_i8nz_slab1024(tc.N, tc.K, aos.data(), qs_nz.data(), sc_nz.data()), ASCKIT_OK);
+        std::vector<uint8_t> aos_back(sS * 34);
+        ASSERT_EQ(asckit_unpack_q8_0_i8nz_slab1024(tc.N, tc.K, qs_nz.data(), sc_nz.data(), aos_back.data()), ASCKIT_OK);
+        ASSERT_EQ(aos_back, aos);
+
+        std::vector<float> hB_deq(sB);
+        for (int64_t n = 0; n < tc.N; ++n) {
+            for (size_t b = 0; b < n_blocks_k; ++b) {
+                const float s = aclFloat16ToFloat(hScH[static_cast<size_t>(n) * n_blocks_k + b]);
+                for (int i = 0; i < 32; ++i) {
+                    const size_t idx = static_cast<size_t>(n * tc.K) + b * 32 + i;
+                    hB_deq[idx] = static_cast<float>(hQs[idx]) * s;
+                }
+            }
+        }
+        auto ref = asckit::test::ref_gemm(hA, hB_deq, {}, tc.M, tc.N, tc.K, false, true);
+
+        asckit::test::GuardedBuffer<float>      dA(sA), dC(sC);
+        asckit::test::GuardedBuffer<int8_t>     dQs(sB);
+        asckit::test::GuardedBuffer<aclFloat16> dSc(sS);
+        dA.upload(hA); dQs.upload(qs_nz); dSc.upload(sc_nz);
+
+        ASSERT_EQ(asckit_gemv_q8_0_i8nz(ctx(), tc.M, tc.N, tc.K, dA.data(), dQs.data(), dSc.data(), dC.data()), ASCKIT_OK);
+        sync();
+        dC.check_guards();
+        // Activation is quantized to Q8_0 (int8 block-32) so tolerate ~1% relative error.
+        auto got = dC.download();
+        double dot = 0.0, nref = 0.0, ngot = 0.0;
+        for (size_t i = 0; i < sC; ++i) {
+            dot  += double(ref[i]) * double(got[i]);
+            nref += double(ref[i]) * double(ref[i]);
+            ngot += double(got[i]) * double(got[i]);
+        }
+        const double cos = dot / (std::sqrt(nref) * std::sqrt(ngot) + 1e-12);
+        EXPECT_GT(cos, 0.9999) << tc.name << " cosine=" << cos;
+        asckit::test::expect_allclose(ref.data(), got.data(), sC, 0.25, 2e-2, tc.name);
+
+        // Cross-check dequant_q8_0_i8nz_to_f16 -> gemv_f16_f32_nz128.
+        asckit::test::GuardedBuffer<aclFloat16> dF16Nz(sB);
+        ASSERT_EQ(asckit_dequant_q8_0_i8nz_to_f16(ctx(), static_cast<int64_t>(sB), dQs.data(), dSc.data(), dF16Nz.data()), ASCKIT_OK);
+        ASSERT_EQ(asckit_gemv_f16_f32_nz128(ctx(), tc.M, tc.N, tc.K, dA.data(), dF16Nz.data(), dC.data()), ASCKIT_OK);
+        sync();
+        dF16Nz.check_guards();
+        asckit::test::expect_allclose(ref.data(), dC.download().data(), sC, 8e-2, 1e-2, "q8_i8nz_deq_f16nz");
+    }
+}

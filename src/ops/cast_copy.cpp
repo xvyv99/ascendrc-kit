@@ -263,4 +263,49 @@ ASCKIT_API asckit_status_t asckit_dequant_q8_0_nz128_to_f16(asckit_ctx_t      ct
     return ASCKIT_OK;
 }
 
+ASCKIT_API asckit_status_t asckit_dequant_q8_0_i8nz_to_f16(asckit_ctx_t      ctx,
+                                                           int64_t           n_elems,
+                                                           const int8_t*     src_qs_i8nz,
+                                                           const aclFloat16* src_scales_nz,
+                                                           aclFloat16*       dst_f16_nz) {
+    if (ctx == nullptr) {
+        return ASCKIT_ERR_INVALID_ARG;
+    }
+    ctx->clear_error();
+    if (src_qs_i8nz == nullptr || src_scales_nz == nullptr || dst_f16_nz == nullptr ||
+        n_elems < 0 || (n_elems % (128LL * 1024LL)) != 0) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG,
+                         "asckit_dequant_q8_0_i8nz_to_f16: invalid pointer or n_elems not multiple of 131072");
+    }
+    if (n_elems == 0) {
+        return ASCKIT_OK;
+    }
+
+    asckit_status_t st = ctx->ensure_device();
+    if (st != ASCKIT_OK) {
+        return st;
+    }
+
+    void* stub = nullptr;
+    std::string err;
+    st = ctx->loader.get_entry("dequant_q8", "asckit_k_dequant_q8_0_i8nz_to_f16", &stub, &err);
+    if (st != ASCKIT_OK) {
+        return ctx->fail(st, err);
+    }
+
+    struct {
+        const int8_t*     qs;
+        const aclFloat16* scales;
+        aclFloat16*       dst;
+        uint64_t          n_blocks;
+    } args{ src_qs_i8nz, src_scales_nz, dst_f16_nz, static_cast<uint64_t>(n_elems / 32) };
+
+    int32_t rt_err = 0;
+    st = ctx->loader.launch(stub, 1, &args, sizeof(args), ctx->stream, &rt_err, &err);
+    if (st != ASCKIT_OK) {
+        return ctx->fail(st, err, rt_err);
+    }
+    return ASCKIT_OK;
+}
+
 }  // extern "C"

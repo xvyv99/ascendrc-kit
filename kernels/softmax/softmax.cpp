@@ -178,9 +178,9 @@ extern "C" __global__ __aicore__ void asckit_k_softmax_f32(asckit_softmax_params
         AscendC::TPipe pipe;
         AscendC::TQue<AscendC::QuePosition::VECIN, 2>  qX;
         AscendC::TQue<AscendC::QuePosition::VECOUT, 2> qD;
-        AscendC::TBuf<AscendC::TPosition::VECCALC> bM, bMH, bTmpA, bTmpB, bMax, bSum, bInvS, bTmp;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> bM, bMH, bTmpA, bTmpB, bMax, bSum, bInvS, bTmp, bBrcb;
 
-        // UB budget: qX=2*32K, qD=2*32K, bM=32K, bMH=16K, bTmpA/B=8K -> ~184 KB <= 248 KB.
+        // UB budget: qX=2*32K, qD=2*32K, bM=32K, bMH=16K, bTmpA/B=8K, bBrcb=2K -> ~186 KB <= 248 KB.
         pipe.InitBuffer(qX,    2, sel * sizeof(float));
         pipe.InitBuffer(qD,    2, sel * sizeof(float));
         pipe.InitBuffer(bTmpA, tmp_el * sizeof(float));
@@ -189,6 +189,7 @@ extern "C" __global__ __aicore__ void asckit_k_softmax_f32(asckit_softmax_params
         pipe.InitBuffer(bSum,  srn_pad * sizeof(float));
         pipe.InitBuffer(bInvS, srn_pad * sizeof(float));
         pipe.InitBuffer(bTmp,  srn_pad * sizeof(float));
+        pipe.InitBuffer(bBrcb, srn_pad * 8u * sizeof(float));
         if (has_mask) {
             pipe.InitBuffer(bM, sel * sizeof(float));
             if (mask_is_f16) pipe.InitBuffer(bMH, sel * sizeof(half));
@@ -200,6 +201,8 @@ extern "C" __global__ __aicore__ void asckit_k_softmax_f32(asckit_softmax_params
         auto ubSum  = bSum.Get<float>();
         auto ubInvS = bInvS.Get<float>();
         auto ubTmp  = bTmp.Get<float>();
+        auto ubBrcb = bBrcb.Get<float>();
+        const AscendC::BrcbRepeatParams brcb_p(1, 8);
 
         for (uint32_t r0 = 0; r0 < rows; r0 += srn) {
             const uint32_t rn  = (rows - r0 < srn) ? (rows - r0) : srn;
@@ -274,31 +277,58 @@ extern "C" __global__ __aicore__ void asckit_k_softmax_f32(asckit_softmax_params
                 AscendC::PipeBarrier<PIPE_V>();
             }
 
-            // 1. Batched row max
+            // 1. Batched row max -> broadcast to 8-float blocks (ZERO GetValue / ZERO PIPE_ALL!)
             max_rows_pow2_f32(ubMax, lX, ubTmpA, rn, cols);
-            AscendC::PipeBarrier<PIPE_ALL>();
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Brcb(ubBrcb, ubMax, static_cast<uint8_t>(srn_pad / 8u), brcb_p);
+            AscendC::PipeBarrier<PIPE_V>();
 
             // 2. Subtract row max & single vector Exp across all rn * cols elements!
             auto lD = qD.AllocTensor<float>();
-            for (uint32_t i = 0; i < rn; ++i) {
-                const float neg_m = -ubMax.GetValue(i);
-                AscendC::Adds(lD[i * cols], lX[i * cols], neg_m, cols);
+            const uint32_t c_chunks = cols / 64u;
+            if (cols <= 1024u) {
+                const AscendC::BinaryRepeatParams bp(1, 1, 0,
+                                                     static_cast<uint8_t>(cols / 8u),
+                                                     static_cast<uint8_t>(cols / 8u), 1);
+                for (uint32_t c = 0; c < c_chunks; ++c) {
+                    AscendC::Sub(lD[c * 64u], lX[c * 64u], ubBrcb, 64u,
+                                 static_cast<uint8_t>(rn), bp);
+                }
+            } else {
+                const AscendC::BinaryRepeatParams bp(1, 1, 0, 8, 8, 0);
+                for (uint32_t i = 0; i < rn; ++i) {
+                    AscendC::Sub(lD[i * cols], lX[i * cols], ubBrcb[i * 8u], 64u,
+                                 static_cast<uint8_t>(c_chunks), bp);
+                }
             }
             qX.FreeTensor(lX);
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::Exp(lD, lD, el);
             AscendC::PipeBarrier<PIPE_V>();
 
-            // 3. Batched row sum + single vector NR reciprocal!
+            // 3. Batched row sum + single vector NR reciprocal + Brcb!
             sum_rows_pow2_f32(ubSum, lD, ubTmpA, ubTmpB, rn, cols);
             AscendC::PipeBarrier<PIPE_V>();
             asckit::vec::reciprocal_nr_f32(ubInvS, ubSum, ubTmp, srn_pad);
-            AscendC::PipeBarrier<PIPE_ALL>();
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Brcb(ubBrcb, ubInvS, static_cast<uint8_t>(srn_pad / 8u), brcb_p);
+            AscendC::PipeBarrier<PIPE_V>();
 
-            // 4. Scale & burst store
-            for (uint32_t i = 0; i < rn; ++i) {
-                const float inv_s = ubInvS.GetValue(i);
-                AscendC::Muls(lD[i * cols], lD[i * cols], inv_s, cols);
+            // 4. Scale & burst store (ZERO GetValue!)
+            if (cols <= 1024u) {
+                const AscendC::BinaryRepeatParams bp(1, 1, 0,
+                                                     static_cast<uint8_t>(cols / 8u),
+                                                     static_cast<uint8_t>(cols / 8u), 1);
+                for (uint32_t c = 0; c < c_chunks; ++c) {
+                    AscendC::Mul(lD[c * 64u], lD[c * 64u], ubBrcb, 64u,
+                                 static_cast<uint8_t>(rn), bp);
+                }
+            } else {
+                const AscendC::BinaryRepeatParams bp(1, 1, 0, 8, 8, 0);
+                for (uint32_t i = 0; i < rn; ++i) {
+                    AscendC::Mul(lD[i * cols], lD[i * cols], ubBrcb[i * 8u], 64u,
+                                 static_cast<uint8_t>(c_chunks), bp);
+                }
             }
             qD.EnQue(lD);
             lD = qD.template DeQue<float>();

@@ -515,6 +515,82 @@ ASCKIT_API asckit_status_t asckit_set_rows_f16_transpose_2d(asckit_ctx_t      ct
     return launch_bundle(ctx, "embedding_kv", "asckit_k_set_rows_f16_transpose_2d", &p, sizeof(p));
 }
 
+ASCKIT_API asckit_status_t asckit_flash_attn_f16kv(asckit_ctx_t      ctx,
+                                                   int64_t           D,
+                                                   int64_t           N_q,
+                                                   int64_t           N_kv,
+                                                   int64_t           H_q,
+                                                   int64_t           H_kv,
+                                                   const float*      Q,
+                                                   int64_t           q_nb1_elems,
+                                                   int64_t           q_nb2_elems,
+                                                   const aclFloat16* K,
+                                                   int64_t           k_nb1_elems,
+                                                   int64_t           k_nb2_elems,
+                                                   const aclFloat16* V,
+                                                   int64_t           v_nb1_elems,
+                                                   int64_t           v_nb2_elems,
+                                                   const aclFloat16* mask,
+                                                   int64_t           m_nb1_elems,
+                                                   float             scale,
+                                                   int32_t           is_causal,
+                                                   float*            O,
+                                                   int64_t           o_nb1_elems,
+                                                   int64_t           o_nb2_elems) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (D != 128 || N_q <= 0 || N_kv <= 0 || H_q <= 0 || H_kv <= 0 || (H_q % H_kv) != 0 ||
+        (H_q / H_kv) > 8 || Q == nullptr || K == nullptr || V == nullptr || O == nullptr) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_flash_attn_f16kv: invalid argument");
+    }
+    if ((k_nb1_elems % 16) != 0 || (v_nb1_elems % 16) != 0) {
+        return ctx->fail(ASCKIT_ERR_UNSUPPORTED, "asckit_flash_attn_f16kv: K/V row stride must be 16-elem aligned");
+    }
+
+    struct {
+        uint64_t Q;
+        uint64_t K;
+        uint64_t V;
+        uint64_t mask;
+        uint64_t O;
+        uint32_t D;
+        uint32_t N_q;
+        uint32_t N_kv;
+        uint32_t H_q;
+        uint32_t H_kv;
+        uint32_t flags;
+        float    scale;
+        uint64_t q_nb1;
+        uint64_t q_nb2;
+        uint64_t k_nb1;
+        uint64_t k_nb2;
+        uint64_t v_nb1;
+        uint64_t v_nb2;
+        uint64_t m_nb1;
+        uint64_t o_nb1;
+        uint64_t o_nb2;
+    } p{
+        dev_addr(Q), dev_addr(K), dev_addr(V), dev_addr(mask), dev_addr(O),
+        static_cast<uint32_t>(D),
+        static_cast<uint32_t>(N_q),
+        static_cast<uint32_t>(N_kv),
+        static_cast<uint32_t>(H_q),
+        static_cast<uint32_t>(H_kv),
+        (mask != nullptr ? 1u : 0u) | (is_causal != 0 ? 2u : 0u),
+        scale,
+        static_cast<uint64_t>(q_nb1_elems),
+        static_cast<uint64_t>(q_nb2_elems),
+        static_cast<uint64_t>(k_nb1_elems),
+        static_cast<uint64_t>(k_nb2_elems),
+        static_cast<uint64_t>(v_nb1_elems),
+        static_cast<uint64_t>(v_nb2_elems),
+        static_cast<uint64_t>(m_nb1_elems),
+        static_cast<uint64_t>(o_nb1_elems),
+        static_cast<uint64_t>(o_nb2_elems),
+    };
+    return launch_bundle(ctx, "flash_attn", "asckit_k_flash_attn_f16kv", &p, sizeof(p));
+}
+
 ASCKIT_API asckit_status_t asckit_cont_4d(asckit_ctx_t           ctx,
                                           const asckit_tensor_t* src,
                                           void*                  dst,

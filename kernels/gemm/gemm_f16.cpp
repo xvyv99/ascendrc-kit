@@ -300,28 +300,22 @@ __aicore__ inline void gemm_16bit_fast128(const asckit_gemm_params_t& p) {
             constexpr uint32_t kMaxSlabK = 1024;
             AscendC::TBuf<AscendC::TPosition::A1>  bufA1;
             AscendC::TBuf<AscendC::TPosition::B1>  bufB1;
-            AscendC::TBuf<AscendC::TPosition::A2>  bufA2;
-            AscendC::TBuf<AscendC::TPosition::B2>  bufB2;
+            AscendC::TQue<AscendC::QuePosition::A2, 2> qA2;
+            AscendC::TQue<AscendC::QuePosition::B2, 2> qB2;
             AscendC::TBuf<AscendC::TPosition::CO1> bufC;
 
             pipe.InitBuffer(bufA1, BM * kMaxSlabK * sizeof(InT));
             pipe.InitBuffer(bufB1, 2 * BN * kMaxSlabK * sizeof(InT));
-            pipe.InitBuffer(bufA2, 4 * BM * BK * sizeof(InT));
-            pipe.InitBuffer(bufB2, 4 * BK * BN * sizeof(InT));
+            pipe.InitBuffer(qA2,   2, BM * BK * sizeof(InT));
+            pipe.InitBuffer(qB2,   2, BK * BN * sizeof(InT));
             pipe.InitBuffer(bufC,  2 * BM * BN * sizeof(float));
 
-            auto a1   = bufA1.Get<InT>();
+            auto a1     = bufA1.Get<InT>();
             auto b1_all = bufB1.Get<InT>();
-            auto a2_all = bufA2.Get<InT>();
-            auto b2_all = bufB2.Get<InT>();
             auto c_all  = bufC.Get<float>();
 
             auto b1_0 = b1_all[0];
             auto b1_1 = b1_all[BN * kMaxSlabK];
-            auto a2_0 = a2_all[0];
-            auto a2_1 = a2_all[2 * BM * BK];
-            auto b2_0 = b2_all[0];
-            auto b2_1 = b2_all[2 * BK * BN];
             auto c_0  = c_all[0];
             auto c_1  = c_all[BM * BN];
 
@@ -394,20 +388,26 @@ __aicore__ inline void gemm_16bit_fast128(const asckit_gemm_params_t& p) {
 
                         for (uint32_t kt = 0; kt < kTiles; ++kt) {
                             const uint32_t kb0 = kt * kB;
+                            auto a2 = qA2.template AllocTensor<InT>();
+                            auto b2 = qB2.template AllocTensor<InT>();
                             for (uint16_t mi = 0; mi < mB; ++mi) {
                                 AscendC::LoadData2DParams pA(mi, kB, mB, 0, 0, false, 0);
-                                AscendC::LoadData(a2_0[mi * kB * 256], a1_cur[kb0 * BM * 16], pA);
+                                AscendC::LoadData(a2[mi * kB * 256], a1_cur[kb0 * BM * 16], pA);
                             }
                             AscendC::LoadData2DParams pB(0, kB * nB, 1, 0, 0, false, 0);
-                            AscendC::LoadData(b2_0, b1_res[kb0 * BN * 16], pB);
-                            AscendC::PipeBarrier<PIPE_ALL>();
+                            AscendC::LoadData(b2, b1_res[kb0 * BN * 16], pB);
+                            qA2.EnQue(a2);
+                            qB2.EnQue(b2);
+                            a2 = qA2.template DeQue<InT>();
+                            b2 = qB2.template DeQue<InT>();
                             AscendC::MmadParams mp;
                             mp.m = BM;
                             mp.n = BN;
                             mp.k = BK;
                             mp.cmatrixInitVal = (kt == 0);
-                            AscendC::Mmad(lC, a2_0, b2_0, mp);
-                            AscendC::PipeBarrier<PIPE_ALL>();
+                            AscendC::Mmad(lC, a2, b2, mp);
+                            qA2.FreeTensor(a2);
+                            qB2.FreeTensor(b2);
                         }
 
                         AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(aev);
@@ -492,20 +492,26 @@ __aicore__ inline void gemm_16bit_fast128(const asckit_gemm_params_t& p) {
 
                     for (uint32_t kt = 0; kt < kTiles; ++kt) {
                         const uint32_t kb0 = kt * kB;
+                        auto a2 = qA2.template AllocTensor<InT>();
+                        auto b2 = qB2.template AllocTensor<InT>();
                         for (uint16_t mi = 0; mi < mB; ++mi) {
                             AscendC::LoadData2DParams pA(mi, kB, mB, 0, 0, false, 0);
-                            AscendC::LoadData(a2_0[mi * kB * 256], a1[kb0 * BM * 16], pA);
+                            AscendC::LoadData(a2[mi * kB * 256], a1[kb0 * BM * 16], pA);
                         }
                         AscendC::LoadData2DParams pB(0, kB * nB, 1, 0, 0, false, 0);
-                        AscendC::LoadData(b2_0, b1[kb0 * BN * 16], pB);
-                        AscendC::PipeBarrier<PIPE_ALL>();
+                        AscendC::LoadData(b2, b1[kb0 * BN * 16], pB);
+                        qA2.EnQue(a2);
+                        qB2.EnQue(b2);
+                        a2 = qA2.template DeQue<InT>();
+                        b2 = qB2.template DeQue<InT>();
                         AscendC::MmadParams mp;
                         mp.m = BM;
                         mp.n = BN;
                         mp.k = BK;
                         mp.cmatrixInitVal = (kt == 0);
-                        AscendC::Mmad(lC, a2_0, b2_0, mp);
-                        AscendC::PipeBarrier<PIPE_ALL>();
+                        AscendC::Mmad(lC, a2, b2, mp);
+                        qA2.FreeTensor(a2);
+                        qB2.FreeTensor(b2);
                     }
 
                     AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(bev);

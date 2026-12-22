@@ -107,6 +107,36 @@ ASCKIT_API asckit_status_t asckit_gemv_q8_0_nz128(asckit_ctx_t      ctx,
                                                   const aclFloat16* B_scales_nz,
                                                   float*            C_f32);
 
+/* Pack/unpack ggml block_q8_0 [N, K] (N % 128 == 0, K % 1024 == 0) into native INT8 Cube
+ * C0=32 NZ128-slab1024 SOA layout:
+ *   qs:     [N/128, K/1024, 32, 128, 32] int8  (direct 1D GM->L1 DMA, zero UB round-trip!)
+ *   scales: [N/128, K/1024, 32, 128]     fp16
+ * and decode GEMV (M <= 16, K <= 4096) via native Mmad<int8, int8, int32>.
+ */
+ASCKIT_API asckit_status_t asckit_pack_q8_0_i8nz_slab1024(int64_t     N,
+                                                          int64_t     K,
+                                                          const void* src_ggml_q8_0,
+                                                          int8_t*     dst_qs_i8nz,
+                                                          aclFloat16* dst_scales_nz);
+ASCKIT_API asckit_status_t asckit_unpack_q8_0_i8nz_slab1024(int64_t           N,
+                                                            int64_t           K,
+                                                            const int8_t*     src_qs_i8nz,
+                                                            const aclFloat16* src_scales_nz,
+                                                            void*             dst_ggml_q8_0);
+ASCKIT_API asckit_status_t asckit_gemv_q8_0_i8nz(asckit_ctx_t      ctx,
+                                                 int64_t           M,
+                                                 int64_t           N,
+                                                 int64_t           K,
+                                                 const float*      A_f32,
+                                                 const int8_t*     B_qs_i8nz,
+                                                 const aclFloat16* B_scales_nz,
+                                                 float*            C_f32);
+ASCKIT_API asckit_status_t asckit_dequant_q8_0_i8nz_to_f16(asckit_ctx_t      ctx,
+                                                           int64_t           n_elems,
+                                                           const int8_t*     src_qs_i8nz,
+                                                           const aclFloat16* src_scales_nz,
+                                                           aclFloat16*       dst_f16_nz);
+
 /* -- Matrix multiplication (C = alpha * op(A) * op(B) + beta * C) ---------- */
 
 /* FP16 GEMM (A: FP16, B: FP16, C: ACL_FLOAT or ACL_FLOAT16).
@@ -404,6 +434,32 @@ ASCKIT_API asckit_status_t asckit_softmax_f32(asckit_ctx_t ctx,
                                               int64_t      mask_rows,
                                               float*       dst,
                                               float        scale);
+
+/* Tiled online-softmax FlashAttention for D == 128, Q (F32), K/V (F16), optional mask (F16),
+ * output O (F32, permuted [D, H_q, N_q] matching ggml_flash_attn_ext).
+ */
+ASCKIT_API asckit_status_t asckit_flash_attn_f16kv(asckit_ctx_t      ctx,
+                                                   int64_t           D,
+                                                   int64_t           N_q,
+                                                   int64_t           N_kv,
+                                                   int64_t           H_q,
+                                                   int64_t           H_kv,
+                                                   const float*      Q,
+                                                   int64_t           q_nb1_elems,
+                                                   int64_t           q_nb2_elems,
+                                                   const aclFloat16* K,
+                                                   int64_t           k_nb1_elems,
+                                                   int64_t           k_nb2_elems,
+                                                   const aclFloat16* V,
+                                                   int64_t           v_nb1_elems,
+                                                   int64_t           v_nb2_elems,
+                                                   const aclFloat16* mask,
+                                                   int64_t           m_nb1_elems,
+                                                   float             scale,
+                                                   int32_t           is_causal,
+                                                   float*            O,
+                                                   int64_t           o_nb1_elems,
+                                                   int64_t           o_nb2_elems);
 
 /* -- Phase 3: Embedding, KV Cache & Strided Copy --------------------------- */
 

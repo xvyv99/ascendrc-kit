@@ -94,6 +94,7 @@ asckit_add_kernel(
     ENTRIES
         asckit_k_gemv_q8_0_planar
         asckit_k_gemv_q8_0_nz128
+        asckit_k_gemv_q8_0_i8nz
 )
 
 asckit_add_kernel(
@@ -103,6 +104,7 @@ asckit_add_kernel(
     ENTRIES
         asckit_k_dequant_q8_0_planar_to_f16
         asckit_k_dequant_q8_0_nz128_to_f16
+        asckit_k_dequant_q8_0_i8nz_to_f16
 )
 
 asckit_add_kernel(
@@ -153,6 +155,13 @@ asckit_add_kernel(
     SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/softmax/softmax.cpp"
     ENTRIES
         asckit_k_softmax_f32
+)
+
+asckit_add_kernel(
+    NAME flash_attn
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/attention/flash_attn.cpp"
+    ENTRIES
+        asckit_k_flash_attn_f16kv
 )
 
 asckit_add_kernel(
