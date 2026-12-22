@@ -108,6 +108,8 @@ __aicore__ inline void rms_norm_impl(const asckit_norm_params_t& p) {
 
     const bool has_w       = (p.flags & kFlagHasW) != 0;
     const bool has_out_sum = FUSED_ADD && ((p.flags & kFlagHasOutSum) != 0);
+    const uint32_t w_rows_raw = (p.flags >> 16);
+    const uint32_t w_rows  = (w_rows_raw == 0u) ? 1u : w_rows_raw;
     const float eps        = p.eps;
     const float inv_cols   = 1.0f / static_cast<float>(static_cast<int32_t>(cols));
 
@@ -115,7 +117,7 @@ __aicore__ inline void rms_norm_impl(const asckit_norm_params_t& p) {
     const uint64_t total = static_cast<uint64_t>(rows) * cols;
     gX.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.x)), total);
     gOutN.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.out_norm)), total);
-    if (has_w) gW.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.w)), cols);
+    if (has_w) gW.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.w)), static_cast<uint64_t>(w_rows) * cols);
     if constexpr (FUSED_ADD) {
         gR.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.residual)), total);
         if (has_out_sum) gOutS.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.out_sum)), total);
@@ -142,10 +144,13 @@ __aicore__ inline void rms_norm_impl(const asckit_norm_params_t& p) {
         const uint32_t srn_pad = asckit::hw::align_up_u32(srn, 64u);
         const uint32_t tmp_el  = (sel / 8u < 64u) ? 64u : (sel / 8u);
 
+        const uint32_t w_cap   = (has_w && w_rows > 1u && w_rows <= srn && (srn % w_rows) == 0u &&
+                                  (w_rows * cols) <= 8192u) ? w_rows : 1u;
+
         pipe.InitBuffer(qX,    2, sel * sizeof(float));
         pipe.InitBuffer(qOut,  2, sel * sizeof(float));
         pipe.InitBuffer(bSq,   sel * sizeof(float));
-        pipe.InitBuffer(bW,    cols * sizeof(float));
+        pipe.InitBuffer(bW,    w_cap * cols * sizeof(float));
         pipe.InitBuffer(bTmpA, tmp_el * sizeof(float));
         pipe.InitBuffer(bTmpB, tmp_el * sizeof(float));
         pipe.InitBuffer(bSum,  srn_pad * sizeof(float));
@@ -169,7 +174,7 @@ __aicore__ inline void rms_norm_impl(const asckit_norm_params_t& p) {
         const AscendC::BrcbRepeatParams brcb_p(1, 8);
 
         if (has_w) {
-            AscendC::DataCopy(ubW, gW[0], cols);
+            AscendC::DataCopy(ubW, gW[0], w_cap * cols);
             AscendC::PipeBarrier<PIPE_ALL>();
         }
         (void)max_el; (void)rn_pad;
@@ -210,7 +215,18 @@ __aicore__ inline void rms_norm_impl(const asckit_norm_params_t& p) {
             asckit::vec::mul_row_brc_pow2_f32(lOut, lX, ubInvS, cols, rn);
             if (has_w) {
                 AscendC::PipeBarrier<PIPE_V>();
-                asckit::vec::mul_row_vec_pow2_f32(lOut, lOut, ubW, cols, rn);
+                if (w_cap > 1u) {
+                    if (srn == w_cap) {
+                        AscendC::Mul(lOut, lOut, ubW, el);
+                    } else {
+                        for (uint32_t rr = 0u; rr < rn; rr += w_cap) {
+                            const uint32_t cnt = (rn - rr < w_cap) ? (rn - rr) : w_cap;
+                            AscendC::Mul(lOut[rr * cols], lOut[rr * cols], ubW, cnt * cols);
+                        }
+                    }
+                } else {
+                    asckit::vec::mul_row_vec_pow2_f32(lOut, lOut, ubW, cols, rn);
+                }
             }
             qOut.EnQue(lOut);
             qX.FreeTensor(lX);

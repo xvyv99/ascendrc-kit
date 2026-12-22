@@ -127,7 +127,30 @@ ASCKIT_API asckit_status_t asckit_core_unary(asckit_ctx_t      ctx,
     asckit_act_params_t p{};
     p.src0 = dev_addr(src); p.dst = dev_addr(dst);
     p.n = static_cast<uint64_t>(n); p.op = static_cast<uint32_t>(op);
+    p.pre_scale = 0.0f;
     return launch_bundle(ctx, "activation", dtype == ACL_FLOAT ? "asckit_k_unary_f32" : "asckit_k_unary_f16", &p, sizeof(p));
+}
+
+ASCKIT_API asckit_status_t asckit_core_scale_unary_f32(asckit_ctx_t      ctx,
+                                                       asckit_unary_op_t op,
+                                                       const float*      src,
+                                                       float*            dst,
+                                                       int64_t           n,
+                                                       float             pre_scale) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (src == nullptr || dst == nullptr || n < 0) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_core_scale_unary_f32: invalid argument");
+    }
+    if (n == 0) return ASCKIT_OK;
+    if (static_cast<int>(op) < 0 || static_cast<int>(op) > 12) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_core_scale_unary_f32: invalid op");
+    }
+    asckit_act_params_t p{};
+    p.src0 = dev_addr(src); p.dst = dev_addr(dst);
+    p.n = static_cast<uint64_t>(n); p.op = static_cast<uint32_t>(op);
+    p.pre_scale = pre_scale;
+    return launch_bundle(ctx, "activation", "asckit_k_unary_f32", &p, sizeof(p));
 }
 
 ASCKIT_API asckit_status_t asckit_core_glu(asckit_ctx_t    ctx,

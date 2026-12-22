@@ -94,6 +94,23 @@ typedef struct asckit_q4_id_params {
     uint32_t n_tokens;
 } asckit_q4_id_params_t;
 
+typedef struct asckit_iq_id_params {
+    uint64_t A_f32;         // [n_tokens, n_b, K]
+    uint64_t B_qs_base;     // expert base pointer
+    uint64_t B_sc_base;     // expert fp16 scales base pointer
+    uint64_t ids;           // [n_tokens, n_used] int32 (-1 skips slot & zeros C)
+    uint64_t lut;           // device LUT (IQ3_XXS: 256 u32 = 1KB; IQ4_XS: 32 i8 = 32B)
+    uint64_t C_f32;         // [n_tokens, n_used, N]
+    uint64_t b_qs_stride;   // bytes per expert slice
+    uint64_t b_sc_stride;   // half elements per expert slice
+    uint32_t N;
+    uint32_t K;
+    uint32_t n_expert;
+    uint32_t n_used;
+    uint32_t n_b;           // 1 (shared A) or n_used (per-slot A)
+    uint32_t n_tokens;
+} asckit_iq_id_params_t;
+
 typedef struct asckit_ssm_conv_params {
     uint64_t sx;            // [d_conv - 1 + n_t, d_inner, n_s] float32
     uint64_t c;             // [d_conv, d_inner] float32
@@ -152,7 +169,7 @@ typedef struct asckit_act_params {
     uint64_t dst;
     uint64_t n;
     uint32_t op;
-    uint32_t reserved;
+    float    pre_scale; // optional pre-scale for unary F32 (0.0f = disabled)
 } asckit_act_params_t;
 
 typedef struct asckit_norm_params {
@@ -382,8 +399,20 @@ typedef struct asckit_dsv4_hc_post_params {
     uint32_t n_embd;
     uint32_t hc;
     uint32_t n_tokens;
-    uint32_t has_comb;
+    uint32_t flags;    // bit0: has_comb, bit1: fuse 2*sigmoid(post_scale * post)
+    float    post_scale;
+    uint32_t reserved;
 } asckit_dsv4_hc_post_params_t;
+
+typedef struct asckit_moe_wsum_params {
+    uint64_t experts;  // [E, n_exp, nt] f32
+    uint64_t weights;  // [n_exp, nt] f32
+    uint64_t dst;      // [E, nt] f32
+    uint32_t E;
+    uint32_t n_exp;
+    uint32_t nt;
+    uint32_t reserved;
+} asckit_moe_wsum_params_t;
 
 typedef struct asckit_top_k_mask_params {
     uint64_t mask;     // [n_kv, ne1, ne2, ne3] f16/f32
@@ -455,6 +484,7 @@ ASCKIT_CHECK_ABI(asckit_kquant_planar_params_t);
 ASCKIT_CHECK_ABI(asckit_kquant_planar_id_params_t);
 ASCKIT_CHECK_ABI(asckit_dsv4_hc_pre_params_t);
 ASCKIT_CHECK_ABI(asckit_dsv4_hc_post_params_t);
+ASCKIT_CHECK_ABI(asckit_moe_wsum_params_t);
 ASCKIT_CHECK_ABI(asckit_top_k_mask_params_t);
 ASCKIT_CHECK_ABI(asckit_lightning_idx_params_t);
 

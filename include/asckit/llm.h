@@ -198,6 +198,26 @@ ASCKIT_API asckit_status_t asckit_llm_dsv4_hc_post_f32(asckit_ctx_t ctx,
                                                        const float* comb,
                                                        float*       dst);
 
+/* Fused DSV4/Qwen4 post-mix with post = 2 * sigmoid(post_scale * raw_post). */
+ASCKIT_API asckit_status_t asckit_llm_dsv4_hc_post_sig2_f32(asckit_ctx_t ctx,
+                                                            int64_t      n_embd,
+                                                            int64_t      hc,
+                                                            int64_t      n_tokens,
+                                                            float        post_scale,
+                                                            const float* x,
+                                                            const float* residual,
+                                                            const float* raw_post,
+                                                            float*       dst);
+
+/* Fused MoE weighted sum: dst[e, t] = sum_{i=0..n_exp-1} weights[i, t] * experts[e, i, t]. */
+ASCKIT_API asckit_status_t asckit_llm_moe_weighted_sum_f32(asckit_ctx_t ctx,
+                                                           int64_t      E,
+                                                           int64_t      n_exp,
+                                                           int64_t      n_tokens,
+                                                           const float* experts,
+                                                           const float* weights,
+                                                           float*       dst);
+
 /* Top-K sparse attention mask selection (GGML_OP_TOP_K_MASK, F16/F32, contiguous). */
 ASCKIT_API asckit_status_t asckit_llm_top_k_mask(asckit_ctx_t   ctx,
                                                  aclDataType    dtype,

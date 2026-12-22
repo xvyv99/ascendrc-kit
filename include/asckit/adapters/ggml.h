@@ -256,6 +256,84 @@ ASCKIT_API asckit_status_t asckit_ggml_gemv_q4_odd_i4nz_id(asckit_ctx_t      ctx
                                                            const int32_t*    ids_i32,
                                                            float*            C_f32);
 
+/* Compact lossless IQ3_XXS packer (28 KB/half = 0.4375 B/w: qe 8K + qo 8K + si 8K + d_blk 4K)
+ * and IQ4_XS packer (36 KB/half = 0.5625 B/w: nibble-paired pre-interleaved qs 32K + d_blk 4K).
+ * Both require N % 128 == 0, K % 512 == 0, K <= 8192. */
+ASCKIT_API asckit_status_t asckit_ggml_pack_iq3_xxs_compact(int64_t     N,
+                                                            int64_t     K,
+                                                            const void* src_ggml_iq3_xxs,
+                                                            uint8_t*    dst_qs,
+                                                            aclFloat16* dst_scales_nz);
+
+ASCKIT_API asckit_status_t asckit_ggml_pack_iq4_xs_compact(int64_t     N,
+                                                           int64_t     K,
+                                                           const void* src_ggml_iq4_xs,
+                                                           uint8_t*    dst_qs,
+                                                           aclFloat16* dst_scales_nz);
+
+ASCKIT_API asckit_status_t asckit_ggml_gemv_iq3_xxs_id(asckit_ctx_t      ctx,
+                                                       int64_t           N,
+                                                       int64_t           K,
+                                                       int64_t           n_expert,
+                                                       int64_t           n_used,
+                                                       int64_t           n_b,
+                                                       int64_t           n_tokens,
+                                                       const float*      A_f32,
+                                                       const uint8_t*    B_qs_base,
+                                                       size_t            b_qs_stride_bytes,
+                                                       const aclFloat16* B_scales_base,
+                                                       size_t            b_sc_stride_elems,
+                                                       const int32_t*    ids_i32,
+                                                       float*            C_f32);
+
+ASCKIT_API asckit_status_t asckit_ggml_gemv_iq4_xs_id(asckit_ctx_t      ctx,
+                                                      int64_t           N,
+                                                      int64_t           K,
+                                                      int64_t           n_expert,
+                                                      int64_t           n_used,
+                                                      int64_t           n_b,
+                                                      int64_t           n_tokens,
+                                                      const float*      A_f32,
+                                                      const uint8_t*    B_qs_base,
+                                                      size_t            b_qs_stride_bytes,
+                                                      const aclFloat16* B_scales_base,
+                                                      size_t            b_sc_stride_elems,
+                                                      const int32_t*    ids_i32,
+                                                      float*            C_f32);
+
+/* Lossless compact K-quant slab512 packers & Cube GEMVs (N % 128 == 0, K % 512 == 0, K <= 4096):
+ *   Q5_K compact: 32 KB q4 + 8 KB qh + 4 KB sc + 4 KB mn = 48 KB/half (0.75 B/w vs 1.125 i8nz, -33.3%)
+ *   Q6_K compact: 32 KB q4 + 16 KB qh + 8 KB sc16        = 56 KB/half (0.875 B/w vs 1.0625 i8nz, -17.6%) */
+ASCKIT_API asckit_status_t asckit_ggml_pack_q5k_compact(int64_t     N,
+                                                        int64_t     K,
+                                                        const void* src_ggml_q5_k,
+                                                        uint8_t*    dst_qs,
+                                                        aclFloat16* dst_scales_nz,
+                                                        aclFloat16* dst_mins_nz);
+
+ASCKIT_API asckit_status_t asckit_ggml_pack_q6k_compact(int64_t     N,
+                                                        int64_t     K,
+                                                        const void* src_ggml_q6_k,
+                                                        uint8_t*    dst_qs,
+                                                        aclFloat16* dst_scales_s16_nz);
+
+ASCKIT_API asckit_status_t asckit_ggml_gemv_q5k_compact(asckit_ctx_t      ctx,
+                                                        int64_t           N,
+                                                        int64_t           K,
+                                                        const float*      A_f32,
+                                                        const uint8_t*    B_qs,
+                                                        const aclFloat16* B_scales,
+                                                        const aclFloat16* B_mins,
+                                                        float*            C_f32);
+
+ASCKIT_API asckit_status_t asckit_ggml_gemv_q6k_compact(asckit_ctx_t      ctx,
+                                                        int64_t           N,
+                                                        int64_t           K,
+                                                        const float*      A_f32,
+                                                        const uint8_t*    B_qs,
+                                                        const aclFloat16* B_scales_s16,
+                                                        float*            C_f32);
+
 #ifdef __cplusplus
 }  /* extern "C" */
 #endif

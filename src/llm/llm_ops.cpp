@@ -459,8 +459,63 @@ ASCKIT_API asckit_status_t asckit_llm_dsv4_hc_post_f32(asckit_ctx_t ctx,
     p.n_embd   = static_cast<uint32_t>(n_embd);
     p.hc       = static_cast<uint32_t>(hc);
     p.n_tokens = static_cast<uint32_t>(n_tokens);
-    p.has_comb = comb ? 1u : 0u;
+    p.flags    = comb ? 1u : 0u;
+    p.post_scale = 1.0f;
     return launch_bundle(ctx, "qwen4_ops", "asckit_k_dsv4_hc_post_f32", &p, sizeof(p));
+}
+
+ASCKIT_API asckit_status_t asckit_llm_dsv4_hc_post_sig2_f32(asckit_ctx_t ctx,
+                                                            int64_t      n_embd,
+                                                            int64_t      hc,
+                                                            int64_t      n_tokens,
+                                                            float        post_scale,
+                                                            const float* x,
+                                                            const float* residual,
+                                                            const float* raw_post,
+                                                            float*       dst) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (x == nullptr || residual == nullptr || raw_post == nullptr || dst == nullptr ||
+        !fits_u32(n_embd) || !fits_u32(hc) || !fits_u32(n_tokens) ||
+        n_embd <= 0 || hc <= 0 || n_tokens <= 0) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_llm_dsv4_hc_post_sig2_f32: invalid argument");
+    }
+    asckit_dsv4_hc_post_params_t p{};
+    p.x          = dev_addr(x);
+    p.residual   = dev_addr(residual);
+    p.post       = dev_addr(raw_post);
+    p.comb       = 0ull;
+    p.dst        = dev_addr(dst);
+    p.n_embd     = static_cast<uint32_t>(n_embd);
+    p.hc         = static_cast<uint32_t>(hc);
+    p.n_tokens   = static_cast<uint32_t>(n_tokens);
+    p.flags      = 2u;
+    p.post_scale = post_scale;
+    return launch_bundle(ctx, "qwen4_ops", "asckit_k_dsv4_hc_post_f32", &p, sizeof(p));
+}
+
+ASCKIT_API asckit_status_t asckit_llm_moe_weighted_sum_f32(asckit_ctx_t ctx,
+                                                           int64_t      E,
+                                                           int64_t      n_exp,
+                                                           int64_t      n_tokens,
+                                                           const float* experts,
+                                                           const float* weights,
+                                                           float*       dst) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (experts == nullptr || weights == nullptr || dst == nullptr ||
+        !fits_u32(E) || !fits_u32(n_exp) || !fits_u32(n_tokens) ||
+        E <= 0 || n_exp <= 0 || n_tokens <= 0) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_llm_moe_weighted_sum_f32: invalid argument");
+    }
+    asckit_moe_wsum_params_t p{};
+    p.experts = dev_addr(experts);
+    p.weights = dev_addr(weights);
+    p.dst     = dev_addr(dst);
+    p.E       = static_cast<uint32_t>(E);
+    p.n_exp   = static_cast<uint32_t>(n_exp);
+    p.nt      = static_cast<uint32_t>(n_tokens);
+    return launch_bundle(ctx, "qwen4_ops", "asckit_k_moe_weighted_sum_f32", &p, sizeof(p));
 }
 
 ASCKIT_API asckit_status_t asckit_llm_top_k_mask(asckit_ctx_t   ctx,

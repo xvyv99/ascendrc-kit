@@ -216,6 +216,13 @@ ASCKIT_API asckit_status_t asckit_core_unary(asckit_ctx_t      ctx,
                                              void*             dst,
                                              int64_t           n);
 
+ASCKIT_API asckit_status_t asckit_core_scale_unary_f32(asckit_ctx_t      ctx,
+                                                       asckit_unary_op_t op,
+                                                       const float*      src,
+                                                       float*            dst,
+                                                       int64_t           n,
+                                                       float             pre_scale);
+
 ASCKIT_API asckit_status_t asckit_core_glu(asckit_ctx_t    ctx,
                                            asckit_glu_op_t op,
                                            aclDataType     dtype,
@@ -233,6 +240,15 @@ ASCKIT_API asckit_status_t asckit_core_rms_norm_f32(asckit_ctx_t ctx,
                                                     const float* w,
                                                     float*       dst,
                                                     float        eps);
+
+ASCKIT_API asckit_status_t asckit_core_rms_norm_wrows_f32(asckit_ctx_t ctx,
+                                                          int64_t      rows,
+                                                          int64_t      cols,
+                                                          int64_t      w_rows,
+                                                          const float* x,
+                                                          const float* w,
+                                                          float*       dst,
+                                                          float        eps);
 
 ASCKIT_API asckit_status_t asckit_core_l2_norm_f32(asckit_ctx_t ctx,
                                                    int64_t      rows,

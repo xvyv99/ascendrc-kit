@@ -18,10 +18,21 @@ ASCKIT_API asckit_status_t asckit_core_rms_norm_f32(asckit_ctx_t ctx,
                                                     const float* w,
                                                     float*       dst,
                                                     float        eps) {
+    return asckit_core_rms_norm_wrows_f32(ctx, rows, cols, 1, x, w, dst, eps);
+}
+
+ASCKIT_API asckit_status_t asckit_core_rms_norm_wrows_f32(asckit_ctx_t ctx,
+                                                          int64_t      rows,
+                                                          int64_t      cols,
+                                                          int64_t      w_rows,
+                                                          const float* x,
+                                                          const float* w,
+                                                          float*       dst,
+                                                          float        eps) {
     if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
     ctx->clear_error();
-    if (x == nullptr || dst == nullptr || !fits_u32(rows) || !fits_u32(cols)) {
-        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_core_rms_norm_f32: invalid argument");
+    if (x == nullptr || dst == nullptr || !fits_u32(rows) || !fits_u32(cols) || w_rows <= 0 || w_rows > 65535) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_core_rms_norm_wrows_f32: invalid argument");
     }
     if (rows == 0 || cols == 0) return ASCKIT_OK;
 
@@ -32,7 +43,7 @@ ASCKIT_API asckit_status_t asckit_core_rms_norm_f32(asckit_ctx_t ctx,
     p.rows     = static_cast<uint32_t>(rows);
     p.cols     = static_cast<uint32_t>(cols);
     p.eps      = eps;
-    p.flags    = (w != nullptr) ? 1u : 0u;
+    p.flags    = ((w != nullptr) ? 1u : 0u) | (static_cast<uint32_t>(w_rows) << 16);
     return launch_bundle(ctx, "norm", "asckit_k_rms_norm_f32", &p, sizeof(p));
 }
 

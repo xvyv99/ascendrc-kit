@@ -220,6 +220,10 @@ __aicore__ inline void unary_impl(const asckit_act_params_t& p) {
         lIn = qIn.template DeQue<T>();
         auto lOut = qOut.AllocTensor<T>();
         if constexpr (sizeof(T) == sizeof(float)) {
+            if (p.pre_scale != 0.0f && p.pre_scale != 1.0f) {
+                AscendC::Muls(lIn, lIn, p.pre_scale, cpad);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
             apply_unary_f32(lOut, lIn, ubT1, ubT2, p.op, cpad);
         } else {
             auto ubXF = bXF.Get<float>();

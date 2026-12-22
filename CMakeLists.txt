@@ -187,6 +187,24 @@ asckit_add_kernel(
 )
 
 asckit_add_kernel(
+    NAME gemv_iq
+    NO_AUTO_SYNC
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/quant/gemv_iq.cpp"
+    ENTRIES
+        asckit_k_gemv_iq3_xxs_id
+        asckit_k_gemv_iq4_xs_id
+)
+
+asckit_add_kernel(
+    NAME gemv_kq_compact
+    NO_AUTO_SYNC
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/quant/gemv_kq_compact.cpp"
+    ENTRIES
+        asckit_k_gemv_q5k_compact
+        asckit_k_gemv_q6k_compact
+)
+
+asckit_add_kernel(
     NAME gemm_quant_f16
     NO_AUTO_SYNC
     SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/quant/gemm_quant_f16.cpp"
@@ -248,6 +266,7 @@ asckit_add_kernel(
     ENTRIES
         asckit_k_dsv4_hc_pre_f32
         asckit_k_dsv4_hc_post_f32
+        asckit_k_moe_weighted_sum_f32
         asckit_k_top_k_mask_f16
         asckit_k_top_k_mask_f32
         asckit_k_lightning_indexer_f32
