@@ -449,6 +449,20 @@ ASCKIT_API asckit_status_t asckit_rope_f32(asckit_ctx_t   ctx,
                                            float          beta_fast,
                                            float          beta_slow);
 
+/* Fused QK-norm + NeoX RoPE for head_dim=128 (uses cached cos/sin LUT on ctx):
+ *   dst = rope_neox(rms_norm(x, eps) * w, pos)
+ */
+ASCKIT_API asckit_status_t asckit_rms_norm_rope_f32(asckit_ctx_t   ctx,
+                                                    const float*   x,
+                                                    const float*   w,
+                                                    const int32_t* pos,
+                                                    float*         dst,
+                                                    int64_t        ne0,
+                                                    int64_t        ne1,
+                                                    int64_t        ne2,
+                                                    float          eps,
+                                                    float          freq_base);
+
 /* -- Phase 3: Softmax ------------------------------------------------------ */
 
 /* Numerically stable softmax over last dimension `cols` (FP32):

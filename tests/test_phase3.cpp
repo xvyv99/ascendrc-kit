@@ -854,4 +854,76 @@ TEST_F(Phase3Test, FlashAttnF16Kv) {
     }
 }
 
+TEST_F(Phase3Test, RmsNormRopeF32) {
+    struct Case { int64_t ne1; int64_t ne2; int32_t pos_base; bool noncontig; const char* name; };
+    const Case cases[] = {
+        { 16,   1,  0, false, "q_dec_p0"   },
+        { 16,   1, 37, false, "q_dec_p37"  },
+        {  8,   1, 99, false, "k_dec_p99"  },
+        { 16,  16,  0, false, "q_pref16"   },
+        {  8, 128, 12, false, "k_pref128"  },
+        { 16,   5,  7, true,  "q_noncontig"},
+    };
+    constexpr int64_t D = 128;
+    constexpr int64_t half_d = D / 2;
+    constexpr float eps = 1e-6f;
+    constexpr float freq_base = 1000000.0f;
+
+    std::vector<double> inv_f(half_d);
+    const double theta_scale = std::pow(static_cast<double>(freq_base), -2.0 / static_cast<double>(D));
+    double cur = 1.0;
+    for (int64_t i = 0; i < half_d; ++i) { inv_f[i] = cur; cur *= theta_scale; }
+
+    for (const auto& tc : cases) {
+        const size_t total = static_cast<size_t>(D * tc.ne1 * tc.ne2);
+        auto hX = asckit::test::gen_uniform_f32(total, -2.0f, 2.0f, 901 + static_cast<int>(tc.ne2));
+        auto hW = asckit::test::gen_uniform_f32(static_cast<size_t>(D), 0.5f, 1.5f, 955);
+        std::vector<int32_t> hPos(static_cast<size_t>(tc.ne2));
+        for (int64_t t = 0; t < tc.ne2; ++t) {
+            hPos[static_cast<size_t>(t)] = tc.noncontig
+                ? (tc.pos_base + static_cast<int32_t>((t * 17 + 3) % 200))
+                : (tc.pos_base + static_cast<int32_t>(t));
+        }
+
+        // Exact FP64 reference: RMSNorm(x) * w -> NeoX RoPE
+        std::vector<float> ref(total, 0.0f);
+        for (int64_t t = 0; t < tc.ne2; ++t) {
+            const double pos = static_cast<double>(hPos[static_cast<size_t>(t)]);
+            for (int64_t h = 0; h < tc.ne1; ++h) {
+                const size_t off = static_cast<size_t>((t * tc.ne1 + h) * D);
+                double sq = 0.0;
+                for (int64_t i = 0; i < D; ++i) {
+                    const double v = hX[off + i];
+                    sq += v * v;
+                }
+                const double rstd = 1.0 / std::sqrt(sq / static_cast<double>(D) + static_cast<double>(eps));
+                std::vector<double> norm(D);
+                for (int64_t i = 0; i < D; ++i) {
+                    norm[i] = static_cast<double>(hX[off + i]) * rstd * static_cast<double>(hW[i]);
+                }
+                for (int64_t i = 0; i < half_d; ++i) {
+                    const double ang = pos * inv_f[i];
+                    const double c = std::cos(ang);
+                    const double s = std::sin(ang);
+                    const double x0 = norm[i];
+                    const double x1 = norm[i + half_d];
+                    ref[off + i]          = static_cast<float>(x0 * c - x1 * s);
+                    ref[off + i + half_d] = static_cast<float>(x0 * s + x1 * c);
+                }
+            }
+        }
+
+        asckit::test::GuardedBuffer<float> dX(total), dW(D), dD(total);
+        asckit::test::GuardedBuffer<int32_t> dPos(static_cast<size_t>(tc.ne2));
+        dX.upload(hX); dW.upload(hW); dPos.upload(hPos);
+
+        ASSERT_EQ(asckit_rms_norm_rope_f32(ctx(), dX.data(), dW.data(), dPos.data(), dD.data(),
+                                           D, tc.ne1, tc.ne2, eps, freq_base),
+                  ASCKIT_OK) << asckit_ctx_get_last_error(ctx());
+        sync();
+        dD.check_guards();
+        asckit::test::expect_allclose(ref.data(), dD.download().data(), total, 1e-4, 1e-4, tc.name);
+    }
+}
+
 }  // namespace

@@ -157,6 +157,7 @@ asckit_add_kernel(
     SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/rope/rope.cpp"
     ENTRIES
         asckit_k_rope_f32
+        asckit_k_rms_norm_rope_f32
 )
 
 asckit_add_kernel(

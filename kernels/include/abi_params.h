@@ -99,6 +99,19 @@ typedef struct asckit_rope_params {
     uint32_t _pad;
 } asckit_rope_params_t;
 
+typedef struct asckit_rms_rope_params {
+    uint64_t x;
+    uint64_t w;
+    uint64_t pos;
+    uint64_t dst;
+    uint64_t cos_lut;
+    uint64_t sin_lut;
+    uint32_t ne1;
+    uint32_t ne2;
+    uint32_t lut_rows;
+    float    eps;
+} asckit_rms_rope_params_t;
+
 typedef struct asckit_softmax_params {
     uint64_t x;
     uint64_t mask;     // optional
