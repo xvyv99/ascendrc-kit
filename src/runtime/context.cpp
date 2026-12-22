@@ -109,6 +109,17 @@ ASCKIT_API asckit_status_t asckit_ctx_destroy(asckit_ctx_t ctx) {
 
     ctx->arena.release();
     ctx->loader.unload_all();
+    if (ctx->rope_cos_lut != nullptr) {
+        asckit::runtime::aligned_free(ctx->rope_cos_lut);
+        ctx->rope_cos_lut = nullptr;
+    }
+    if (ctx->rope_sin_lut != nullptr) {
+        asckit::runtime::aligned_free(ctx->rope_sin_lut);
+        ctx->rope_sin_lut = nullptr;
+    }
+    ctx->rope_lut_rows = 0;
+    ctx->rope_lut_hd   = 0;
+    ctx->rope_lut_base = 0.0f;
 
     if (ctx->owns_stream && ctx->stream != nullptr) {
         aclrtDestroyStream(ctx->stream);

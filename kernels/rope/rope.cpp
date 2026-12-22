@@ -177,6 +177,187 @@ extern "C" __global__ __aicore__ void asckit_k_rope_f32(asckit_rope_params_t p) 
     const bool vec_neox_fast = is_neox && (ne0 <= kMaxD) && ((ne0 % 8u) == 0) &&
                                (half_d <= 512u) && ((half_d % 8u) == 0) && (ne1 * ne0 <= 16384u);
 
+    // Ultra-fast LUT path for standard NeoX head_dim=128 (zero Ln/Exp/Taylor sincos!).
+    if (vec_neox_fast && p.cos_lut != 0 && p.sin_lut != 0 && p.lut_rows > 0 &&
+        !has_ff && (n_dims == ne0) && (ne0 == 128u) && (half_d == 64u) && (ne1 <= 255u) &&
+        (ne2 <= 4096u)) {
+        const uint32_t tok_elems = ne1 * 128u;
+        const uint32_t head_half = ne1 * 64u;
+        const uint8_t  rep_s     = 16u;  // 128 / 8
+        const AscendC::BinaryRepeatParams load_bp(1, 1, 1, 8, rep_s, 0);
+        const AscendC::BinaryRepeatParams store_bp(1, 1, 1, rep_s, 8, 8);
+
+        AscendC::GlobalTensor<float> gCosLut, gSinLut;
+        gCosLut.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.cos_lut)),
+                                static_cast<uint64_t>(p.lut_rows) * 64u);
+        gSinLut.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.sin_lut)),
+                                static_cast<uint64_t>(p.lut_rows) * 64u);
+
+        if (ne2 == 1u) {
+            // Single-token decode fast path: minimal UB init + zero PIPE_ALL after DataCopy.
+            AscendC::TPipe pipe;
+            AscendC::TBuf<AscendC::TPosition::VECCALC> bPos, bX, bD, bCos, bSin, bT0, bT1;
+            pipe.InitBuffer(bPos, 64u * sizeof(int32_t));
+            pipe.InitBuffer(bX,   tok_elems * sizeof(float));
+            pipe.InitBuffer(bD,   tok_elems * sizeof(float));
+            pipe.InitBuffer(bCos, 64u * sizeof(float));
+            pipe.InitBuffer(bSin, 64u * sizeof(float));
+            pipe.InitBuffer(bT0,  head_half * sizeof(float));
+            pipe.InitBuffer(bT1,  head_half * sizeof(float));
+
+            auto ubPos = bPos.Get<int32_t>();
+            AscendC::DataCopyExtParams pp{1, static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0};
+            AscendC::DataCopyPadExtParams<int32_t> pad{true, 0, 0, 0};
+            AscendC::DataCopyPad(ubPos, gPos[0], pp, pad);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+            const int32_t pos0 = ubPos.GetValue(0);
+
+            if (pos0 >= 0 && static_cast<uint32_t>(pos0) < p.lut_rows) {
+                auto ubX   = bX.Get<float>();
+                auto ubD   = bD.Get<float>();
+                auto ubCos = bCos.Get<float>();
+                auto ubSin = bSin.Get<float>();
+                auto ubT0  = bT0.Get<float>();
+                auto ubT1  = bT1.Get<float>();
+
+                const uint64_t lut_off = static_cast<uint64_t>(static_cast<uint32_t>(pos0)) * 64u;
+                AscendC::DataCopy(ubCos, gCosLut[lut_off], 64u);
+                AscendC::DataCopy(ubSin, gSinLut[lut_off], 64u);
+                AscendC::DataCopy(ubX,   gX[0], tok_elems);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+
+                AscendC::Mul(ubT0, ubX,       ubCos, 64u, static_cast<uint8_t>(ne1), load_bp);
+                AscendC::Mul(ubT1, ubX[64u],  ubSin, 64u, static_cast<uint8_t>(ne1), load_bp);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Sub(ubD,       ubT0, ubT1,  64u, static_cast<uint8_t>(ne1), store_bp);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Mul(ubT0, ubX,       ubSin, 64u, static_cast<uint8_t>(ne1), load_bp);
+                AscendC::Mul(ubT1, ubX[64u],  ubCos, 64u, static_cast<uint8_t>(ne1), load_bp);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Add(ubD[64u],  ubT0, ubT1,  64u, static_cast<uint8_t>(ne1), store_bp);
+
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+                AscendC::DataCopy(gD[0], ubD, tok_elems);
+                return;
+            }
+        } else {
+            // Prefill batched LUT path: double-buffered qX/qD/qCos/qSin, 3 barriers per batch!
+            const uint32_t io_bt_raw = 8192u / tok_elems;
+            const uint32_t io_bt     = (io_bt_raw == 0u) ? 1u : ((io_bt_raw > 16u) ? 16u : io_bt_raw);
+            const uint32_t io_pad    = asckit::hw::align_up_u32(io_bt * tok_elems, 64u);
+            const uint32_t cs_pad    = io_bt * 64u;
+            const uint32_t t_pad     = io_bt * head_half;
+
+            AscendC::TPipe pipe;
+            AscendC::TQue<AscendC::QuePosition::VECIN, 2>  qX, qCos, qSin;
+            AscendC::TQue<AscendC::QuePosition::VECOUT, 2> qD;
+            AscendC::TBuf<AscendC::TPosition::VECCALC> bPos, bT0, bT1;
+            pipe.InitBuffer(qX,   2, io_pad * sizeof(float));
+            pipe.InitBuffer(qD,   2, io_pad * sizeof(float));
+            pipe.InitBuffer(qCos, 2, cs_pad * sizeof(float));
+            pipe.InitBuffer(qSin, 2, cs_pad * sizeof(float));
+            pipe.InitBuffer(bPos, asckit::hw::align_up_u32(ne2, 64u) * sizeof(int32_t));
+            pipe.InitBuffer(bT0,  t_pad * sizeof(float));
+            pipe.InitBuffer(bT1,  t_pad * sizeof(float));
+
+            auto ubPos = bPos.Get<int32_t>();
+            auto ubT0  = bT0.Get<float>();
+            auto ubT1  = bT1.Get<float>();
+
+            AscendC::DataCopyExtParams pp{1, ne2 * static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0};
+            AscendC::DataCopyPadExtParams<int32_t> pad{true, 0, 0, 0};
+            AscendC::DataCopyPad(ubPos, gPos[0], pp, pad);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+
+            bool all_ok    = true;
+            bool is_contig = true;
+            const int32_t pos0 = ubPos.GetValue(0);
+            for (uint32_t i = 0u; i < ne2; ++i) {
+                const int32_t pv = ubPos.GetValue(i);
+                if (pv < 0 || static_cast<uint32_t>(pv) >= p.lut_rows) {
+                    all_ok = false;
+                    break;
+                }
+                if (pv != pos0 + static_cast<int32_t>(i)) {
+                    is_contig = false;
+                }
+            }
+
+            if (all_ok) {
+                for (uint32_t t0 = 0u; t0 < ne2; t0 += io_bt) {
+                    const uint32_t bt      = (ne2 - t0 < io_bt) ? (ne2 - t0) : io_bt;
+                    const uint32_t bel     = bt * tok_elems;
+                    const uint64_t tok_off = static_cast<uint64_t>(t0) * tok_elems;
+
+                    auto lX   = qX.AllocTensor<float>();
+                    auto lCos = qCos.AllocTensor<float>();
+                    auto lSin = qSin.AllocTensor<float>();
+                    AscendC::DataCopy(lX, gX[tok_off], bel);
+                    if (is_contig) {
+                        const uint64_t lut_off = static_cast<uint64_t>(static_cast<uint32_t>(pos0) + t0) * 64u;
+                        AscendC::DataCopy(lCos, gCosLut[lut_off], bt * 64u);
+                        AscendC::DataCopy(lSin, gSinLut[lut_off], bt * 64u);
+                    } else {
+                        for (uint32_t ti = 0u; ti < bt; ++ti) {
+                            const uint64_t lut_off = static_cast<uint64_t>(static_cast<uint32_t>(ubPos.GetValue(t0 + ti))) * 64u;
+                            AscendC::DataCopy(lCos[ti * 64u], gCosLut[lut_off], 64u);
+                            AscendC::DataCopy(lSin[ti * 64u], gSinLut[lut_off], 64u);
+                        }
+                    }
+                    qX.EnQue(lX);
+                    qCos.EnQue(lCos);
+                    qSin.EnQue(lSin);
+
+                    lX   = qX.template DeQue<float>();
+                    lCos = qCos.template DeQue<float>();
+                    lSin = qSin.template DeQue<float>();
+                    auto lD = qD.AllocTensor<float>();
+
+                    for (uint32_t ti = 0u; ti < bt; ++ti) {
+                        const uint32_t base  = ti * tok_elems;
+                        const uint32_t tbase = ti * head_half;
+                        const uint32_t cso   = ti * 64u;
+                        AscendC::Mul(ubT0[tbase], lX[base],       lCos[cso], 64u, static_cast<uint8_t>(ne1), load_bp);
+                        AscendC::Mul(ubT1[tbase], lX[base + 64u], lSin[cso], 64u, static_cast<uint8_t>(ne1), load_bp);
+                    }
+                    AscendC::PipeBarrier<PIPE_V>();
+                    for (uint32_t ti = 0u; ti < bt; ++ti) {
+                        const uint32_t base  = ti * tok_elems;
+                        const uint32_t tbase = ti * head_half;
+                        AscendC::Sub(lD[base], ubT0[tbase], ubT1[tbase], 64u, static_cast<uint8_t>(ne1), store_bp);
+                    }
+                    AscendC::PipeBarrier<PIPE_V>();
+                    for (uint32_t ti = 0u; ti < bt; ++ti) {
+                        const uint32_t base  = ti * tok_elems;
+                        const uint32_t tbase = ti * head_half;
+                        const uint32_t cso   = ti * 64u;
+                        AscendC::Mul(ubT0[tbase], lX[base],       lSin[cso], 64u, static_cast<uint8_t>(ne1), load_bp);
+                        AscendC::Mul(ubT1[tbase], lX[base + 64u], lCos[cso], 64u, static_cast<uint8_t>(ne1), load_bp);
+                    }
+                    AscendC::PipeBarrier<PIPE_V>();
+                    for (uint32_t ti = 0u; ti < bt; ++ti) {
+                        const uint32_t base  = ti * tok_elems;
+                        const uint32_t tbase = ti * head_half;
+                        AscendC::Add(lD[base + 64u], ubT0[tbase], ubT1[tbase], 64u, static_cast<uint8_t>(ne1), store_bp);
+                    }
+
+                    qD.EnQue(lD);
+                    qX.FreeTensor(lX);
+                    qCos.FreeTensor(lCos);
+                    qSin.FreeTensor(lSin);
+                    lD = qD.template DeQue<float>();
+                    AscendC::DataCopy(gD[tok_off], lD, bel);
+                    qD.FreeTensor(lD);
+                }
+                return;
+            }
+        }
+    }
+
     if (vec_neox_fast) {
         const uint32_t tok_elems = ne1 * ne0;
         // Batch multiple tokens in qX/qD (up to 8192 floats = 32 KB/slot) and precompute

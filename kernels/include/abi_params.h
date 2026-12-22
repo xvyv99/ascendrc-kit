@@ -93,6 +93,10 @@ typedef struct asckit_rope_params {
     float    attn_factor;
     float    beta_fast;
     float    beta_slow;
+    uint64_t cos_lut;      // optional [lut_rows, half_d] float32
+    uint64_t sin_lut;      // optional [lut_rows, half_d] float32
+    uint32_t lut_rows;
+    uint32_t _pad;
 } asckit_rope_params_t;
 
 typedef struct asckit_softmax_params {

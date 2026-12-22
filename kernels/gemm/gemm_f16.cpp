@@ -578,6 +578,126 @@ __aicore__ inline void gemm_16bit_fast128(const asckit_gemm_params_t& p) {
         AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
         AscendC::SetFlag<AscendC::HardEvent::FIX_M>(EVENT_ID1);
 
+        // Fast N-outer / K-slab-outer path for M >= 256: reads every B slab EXACTLY 1x from DDR!
+        // Accumulates partial K slabs in L2-resident gC using Fixpipe SetAtomicAdd<float>().
+        if constexpr (QMODE == QuantMode_t::NoQuant) {
+            if (mTiles > 1u && nSlabs > 1u) {
+                constexpr uint32_t kSlabElems = BN * kSlab;
+                const uint32_t total_steps = nTiles * nSlabs;
+                // Choose ks_outer when A > 4 MB and C <= 4 MB (e.g. 1.7B pp512 down_proj: M=512, N=2048, K=6144),
+                // so A[:, ks] (1 MB) and C (4 MB) stay L2-resident while B is streamed once!
+                // Otherwise choose nt_outer (A <= 4 MB, C strip [M, 128] = 256 KB stays L2-resident).
+                const bool ks_outer = (static_cast<uint64_t>(M) * K > 2097152ull) &&
+                                      (static_cast<uint64_t>(M) * N <= 1048576ull);
+
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID2);
+
+                const uint32_t nt0 = 0u;
+                const uint32_t ks0 = 0u;
+                const uint64_t b_idx0 = static_cast<uint64_t>(nt0) * nSlabs + ks0;
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID0);
+                AscendC::DataCopy(b1_0, gB[b_idx0 * kSlabElems], kSlabElems);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID0);
+
+                uint32_t global_c_step = 0u;
+                bool atomic_on = false;
+
+                for (uint32_t step = 0u; step < total_steps; ++step) {
+                    const uint32_t nt  = ks_outer ? (step % nTiles) : (step / nSlabs);
+                    const uint32_t ks  = ks_outer ? (step / nTiles) : (step % nSlabs);
+                    const uint32_t cur = step & 1u;
+                    const event_t  bev = cur ? EVENT_ID1 : EVENT_ID0;
+                    auto b1_cur = cur ? b1_1 : b1_0;
+
+                    const bool want_atomic = (ks > 0u);
+                    if (want_atomic != atomic_on) {
+                        AscendC::PipeBarrier<PIPE_FIX>();
+                        if (want_atomic) {
+                            AscendC::SetAtomicAdd<float>();
+                        } else {
+                            AscendC::SetAtomicNone();
+                        }
+                        atomic_on = want_atomic;
+                    }
+
+                    for (uint32_t mt = 0u; mt < mTiles; ++mt) {
+                        const uint32_t m0 = mt * BM;
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID2);
+                        AscendC::Nd2NzParams ndA(1, BM, kSlab, 0, K, BM, 1, 0);
+                        AscendC::DataCopy(a1, gA[static_cast<uint64_t>(m0) * K + ks * kSlab], ndA);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID2);
+
+                        if (mt == 0u && step + 1u < total_steps) {
+                            const uint32_t nstep  = step + 1u;
+                            const uint32_t nnt    = ks_outer ? (nstep % nTiles) : (nstep / nSlabs);
+                            const uint32_t nks    = ks_outer ? (nstep / nTiles) : (nstep % nSlabs);
+                            const uint64_t nb_idx = static_cast<uint64_t>(nnt) * nSlabs + nks;
+                            const uint32_t nxt    = nstep & 1u;
+                            const event_t  nev    = nxt ? EVENT_ID1 : EVENT_ID0;
+                            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(nev);
+                            AscendC::DataCopy(nxt ? b1_1 : b1_0, gB[nb_idx * kSlabElems], kSlabElems);
+                            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(nev);
+                        }
+
+                        if (mt == 0u) {
+                            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(bev);
+                        }
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(EVENT_ID2);
+
+                        const uint32_t cbuf = global_c_step & 1u;
+                        const event_t  cev  = cbuf ? EVENT_ID1 : EVENT_ID0;
+                        auto lC = cbuf ? c_1 : c_0;
+                        AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(cev);
+
+                        for (uint32_t lk = 0u; lk < kPerSlab; ++lk) {
+                            const uint32_t kb0 = lk * kB;
+                            auto a2 = qA2.template AllocTensor<InT>();
+                            auto b2 = qB2.template AllocTensor<InT>();
+                            for (uint16_t mi = 0; mi < mB; ++mi) {
+                                AscendC::LoadData2DParams pA(mi, kB, mB, 0, 0, false, 0);
+                                AscendC::LoadData(a2[mi * kB * 256], a1[kb0 * BM * 16], pA);
+                            }
+                            AscendC::LoadData2DParams pB(0, kB * nB, 1, 0, 0, false, 0);
+                            AscendC::LoadData(b2, b1_cur[kb0 * BN * 16], pB);
+                            qA2.EnQue(a2);
+                            qB2.EnQue(b2);
+                            a2 = qA2.template DeQue<InT>();
+                            b2 = qB2.template DeQue<InT>();
+                            AscendC::MmadParams mp;
+                            mp.m = BM; mp.n = BN; mp.k = BK;
+                            mp.cmatrixInitVal = (lk == 0u);
+                            AscendC::Mmad(lC, a2, b2, mp);
+                            qA2.FreeTensor(a2);
+                            qB2.FreeTensor(b2);
+                        }
+                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID2);
+
+                        AscendC::SetFlag<AscendC::HardEvent::M_FIX>(cev);
+                        AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(cev);
+                        AscendC::FixpipeParams<float> fp;
+                        fp.cburstNum = nB; fp.burstLen = BM * 2; fp.srcStride = 0; fp.dstStride = N;
+                        fp.nz2ndParams.nz2ndEn = true; fp.nz2ndParams.originalNSize = BN; fp.nz2ndParams.ndNum = 1;
+                        fp.quantParams.quantPre = QMODE;
+                        AscendC::Fixpipe(gC[static_cast<uint64_t>(m0) * N + nt * BN], lC, fp);
+                        AscendC::SetFlag<AscendC::HardEvent::FIX_M>(cev);
+                        ++global_c_step;
+                    }
+                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(bev);
+                }
+
+                if (atomic_on) {
+                    AscendC::PipeBarrier<PIPE_FIX>();
+                    AscendC::SetAtomicNone();
+                }
+                AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(EVENT_ID1);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID1);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(EVENT_ID2);
+                return;
+            }
+        }
+
         // Clean mTiles-outer, nTiles-middle, nSlabs-inner loop (1D linear B slabs, zero L0C spill!).
         for (uint32_t mt = 0; mt < mTiles; ++mt) {
             const uint32_t m0 = mt * BM;

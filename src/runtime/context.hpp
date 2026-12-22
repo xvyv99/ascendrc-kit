@@ -18,6 +18,13 @@ struct asckit_ctx {
     std::string                    last_error;
     int32_t                        last_acl_error       = 0;
 
+    // Lazily cached FP32 RoPE cos/sin LUT [rope_lut_rows, rope_lut_hd].
+    float*                         rope_cos_lut         = nullptr;
+    float*                         rope_sin_lut         = nullptr;
+    uint32_t                       rope_lut_rows        = 0;
+    uint32_t                       rope_lut_hd          = 0;
+    float                          rope_lut_base        = 0.0f;
+
     void clear_error() {
         last_error.clear();
         last_acl_error = 0;
