@@ -113,4 +113,85 @@ ASCKIT_API asckit_status_t asckit_core_set_rows(asckit_ctx_t ctx,
     return launch_bundle(ctx, "indexing", entry, &p, sizeof(p));
 }
 
+ASCKIT_API asckit_status_t asckit_core_concat_4d(asckit_ctx_t  ctx,
+                                                 aclDataType   dtype,
+                                                 const void*   a, const int64_t a_ne[4],
+                                                 const void*   b, const int64_t b_ne[4],
+                                                 void*         dst,
+                                                 int32_t       dim) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (a == nullptr || b == nullptr || dst == nullptr || a_ne == nullptr || b_ne == nullptr ||
+        dim < 0 || dim > 3) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_core_concat_4d: invalid argument");
+    }
+    const size_t esz = asckit_dtype_size(dtype);
+    if (esz != 2 && esz != 4) {
+        return ctx->fail(ASCKIT_ERR_UNSUPPORTED, "asckit_core_concat_4d: only 2B/4B dtypes supported");
+    }
+    asckit_concat4d_params_t p{};
+    p.a = dev_addr(a); p.b = dev_addr(b); p.dst = dev_addr(dst);
+    p.dim = static_cast<uint32_t>(dim);
+    for (int i = 0; i < 4; ++i) {
+        if (!fits_u32(a_ne[i]) || !fits_u32(b_ne[i])) {
+            return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_core_concat_4d: dim overflow");
+        }
+        p.a_ne[i] = static_cast<uint32_t>(a_ne[i]);
+        p.b_ne[i] = static_cast<uint32_t>(b_ne[i]);
+    }
+    return launch_bundle(ctx, "indexing", esz == 2 ? "asckit_k_concat_4d_u16" : "asckit_k_concat_4d_u32", &p, sizeof(p));
+}
+
+ASCKIT_API asckit_status_t asckit_core_repeat_4d(asckit_ctx_t  ctx,
+                                                 aclDataType   dtype,
+                                                 const void*   src, const int64_t s_ne[4],
+                                                 void*         dst, const int64_t d_ne[4]) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (src == nullptr || dst == nullptr || s_ne == nullptr || d_ne == nullptr) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_core_repeat_4d: invalid argument");
+    }
+    const size_t esz = asckit_dtype_size(dtype);
+    if (esz != 2 && esz != 4) {
+        return ctx->fail(ASCKIT_ERR_UNSUPPORTED, "asckit_core_repeat_4d: only 2B/4B dtypes supported");
+    }
+    asckit_repeat4d_params_t p{};
+    p.src = dev_addr(src); p.dst = dev_addr(dst);
+    for (int i = 0; i < 4; ++i) {
+        if (!fits_u32(s_ne[i]) || !fits_u32(d_ne[i]) || s_ne[i] == 0) {
+            return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_core_repeat_4d: invalid dim");
+        }
+        p.s_ne[i] = static_cast<uint32_t>(s_ne[i]);
+        p.d_ne[i] = static_cast<uint32_t>(d_ne[i]);
+    }
+    return launch_bundle(ctx, "indexing", esz == 2 ? "asckit_k_repeat_4d_u16" : "asckit_k_repeat_4d_u32", &p, sizeof(p));
+}
+
+ASCKIT_API asckit_status_t asckit_core_pad_4d(asckit_ctx_t  ctx,
+                                              aclDataType   dtype,
+                                              const void*   src, const int64_t s_ne[4],
+                                              void*         dst, const int64_t d_ne[4],
+                                              const int32_t lp[4]) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (src == nullptr || dst == nullptr || s_ne == nullptr || d_ne == nullptr || lp == nullptr) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_core_pad_4d: invalid argument");
+    }
+    const size_t esz = asckit_dtype_size(dtype);
+    if (esz != 2 && esz != 4) {
+        return ctx->fail(ASCKIT_ERR_UNSUPPORTED, "asckit_core_pad_4d: only 2B/4B dtypes supported");
+    }
+    asckit_pad4d_params_t p{};
+    p.src = dev_addr(src); p.dst = dev_addr(dst);
+    for (int i = 0; i < 4; ++i) {
+        if (!fits_u32(s_ne[i]) || !fits_u32(d_ne[i]) || lp[i] < 0) {
+            return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_core_pad_4d: invalid dim");
+        }
+        p.s_ne[i] = static_cast<uint32_t>(s_ne[i]);
+        p.d_ne[i] = static_cast<uint32_t>(d_ne[i]);
+        p.lp[i]   = static_cast<uint32_t>(lp[i]);
+    }
+    return launch_bundle(ctx, "indexing", esz == 2 ? "asckit_k_pad_4d_u16" : "asckit_k_pad_4d_u32", &p, sizeof(p));
+}
+
 }  // extern "C"

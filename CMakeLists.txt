@@ -98,6 +98,8 @@ asckit_add_kernel(
         asckit_k_ewise_f16
         asckit_k_scale_f32
         asckit_k_clamp_f32
+        asckit_k_fill_f32
+        asckit_k_fill_f16
 )
 
 asckit_add_kernel(
@@ -117,6 +119,7 @@ asckit_add_kernel(
         asckit_k_rms_norm_f32
         asckit_k_l2_norm_f32
         asckit_k_add_rms_norm_f32
+        asckit_k_sum_rows_f32
         asckit_k_layer_norm_f32
 )
 
@@ -140,6 +143,12 @@ asckit_add_kernel(
         asckit_k_set_rows_f16_transpose_2d
         asckit_k_cont_4d_f32
         asckit_k_cont_4d_f16
+        asckit_k_concat_4d_u16
+        asckit_k_concat_4d_u32
+        asckit_k_repeat_4d_u16
+        asckit_k_repeat_4d_u32
+        asckit_k_pad_4d_u16
+        asckit_k_pad_4d_u32
 )
 
 asckit_add_kernel(

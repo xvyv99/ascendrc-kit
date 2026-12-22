@@ -412,6 +412,74 @@ extern "C" __global__ __aicore__ void asckit_k_add_rms_norm_f32(asckit_norm_para
     rms_norm_impl<true>(p);
 }
 
+extern "C" __global__ __aicore__ void asckit_k_sum_rows_f32(asckit_norm_params_t p) {
+    const uint32_t rows = p.rows;
+    const uint32_t cols = p.cols;
+    if (rows == 0u || cols == 0u) return;
+
+    const uint64_t total = static_cast<uint64_t>(rows) * cols;
+    AscendC::GlobalTensor<float> gX, gOut;
+    gX.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.x)), total);
+    gOut.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.out_norm)), rows);
+
+    AscendC::TPipe pipe;
+    if (is_pow2_ge64(cols)) {
+        const uint32_t kTileElems = 8192u;
+        const uint32_t rn_max = (kTileElems / cols > 255u) ? 255u : (kTileElems / cols);
+        AscendC::TBuf<AscendC::TPosition::VECCALC> bX, bA, bB, bS;
+        pipe.InitBuffer(bX, kTileElems * sizeof(float));
+        pipe.InitBuffer(bA, 2048u * sizeof(float));
+        pipe.InitBuffer(bB, 2048u * sizeof(float));
+        pipe.InitBuffer(bS, 256u * sizeof(float));
+        auto ubX = bX.Get<float>();
+        auto ubA = bA.Get<float>();
+        auto ubB = bB.Get<float>();
+        auto ubS = bS.Get<float>();
+
+        for (uint32_t r0 = 0u; r0 < rows; r0 += rn_max) {
+            const uint32_t rn = (rows - r0 < rn_max) ? (rows - r0) : rn_max;
+            AscendC::DataCopy(ubX, gX[static_cast<uint64_t>(r0) * cols], rn * cols);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            sum_rows_pow2_f32(ubS, ubX, ubA, ubB, rn, cols);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            store_f32(gOut, r0, ubS, rn);
+            AscendC::PipeBarrier<PIPE_ALL>();
+        }
+        return;
+    }
+
+    constexpr uint32_t kChunk = 4096u;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> bX, bA, bB;
+    pipe.InitBuffer(bX, kChunk * sizeof(float));
+    pipe.InitBuffer(bA, 512u * sizeof(float));
+    pipe.InitBuffer(bB, 512u * sizeof(float));
+    auto ubX = bX.Get<float>();
+    auto ubA = bA.Get<float>();
+    auto ubB = bB.Get<float>();
+
+    for (uint32_t r = 0u; r < rows; ++r) {
+        const uint64_t row_off = static_cast<uint64_t>(r) * cols;
+        float sum = 0.0f;
+        for (uint32_t c0 = 0u; c0 < cols; c0 += kChunk) {
+            const uint32_t cnt  = (cols - c0 < kChunk) ? (cols - c0) : kChunk;
+            const uint32_t cpad = asckit::hw::align_up_u32(cnt, 64u);
+            if (cnt < cpad) {
+                AscendC::Duplicate(ubX, 0.0f, cpad);
+                AscendC::PipeBarrier<PIPE_ALL>();
+            }
+            load_f32(ubX, gX, row_off + c0, cnt);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            const uint32_t blk_end = asckit::hw::align_up_u32(cnt, 8u);
+            if (cnt < blk_end) {
+                for (uint32_t i = cnt; i < blk_end; ++i) ubX.SetValue(i, 0.0f);
+                AscendC::PipeBarrier<PIPE_ALL>();
+            }
+            sum += sum_row_f32(ubX, ubA, ubB, cpad);
+        }
+        gOut.SetValue(r, sum);
+    }
+}
+
 // Row-wise L2 normalization (GGML_OP_L2_NORM, FP32):
 //   dst[r, c] = x[r, c] / max(sqrt(sum_j x[r, j]^2), eps)
 extern "C" __global__ __aicore__ void asckit_k_l2_norm_f32(asckit_norm_params_t p) {

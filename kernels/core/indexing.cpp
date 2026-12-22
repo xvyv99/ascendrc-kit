@@ -741,3 +741,113 @@ extern "C" __global__ __aicore__ void asckit_k_cont_4d_f32(asckit_cont4d_params_
 extern "C" __global__ __aicore__ void asckit_k_cont_4d_f16(asckit_cont4d_params_t p) {
     cont_4d_impl<half>(p);
 }
+
+template <typename T>
+__aicore__ inline void concat_4d_impl(const asckit_concat4d_params_t& p) {
+    const uint32_t dim = p.dim;
+    uint32_t d_ne[4];
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        d_ne[i] = (i == dim) ? (p.a_ne[i] + p.b_ne[i]) : p.a_ne[i];
+    }
+    const uint64_t total_a = static_cast<uint64_t>(p.a_ne[0]) * p.a_ne[1] * p.a_ne[2] * p.a_ne[3];
+    const uint64_t total_b = static_cast<uint64_t>(p.b_ne[0]) * p.b_ne[1] * p.b_ne[2] * p.b_ne[3];
+    const uint64_t total_d = total_a + total_b;
+    if (total_d == 0u) return;
+
+    AscendC::GlobalTensor<T> gA, gB, gD;
+    gA.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(static_cast<uintptr_t>(p.a)), total_a);
+    gB.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(static_cast<uintptr_t>(p.b)), total_b);
+    gD.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(static_cast<uintptr_t>(p.dst)), total_d);
+
+    constexpr uint32_t kAlign = 32u / sizeof(T);
+    for (uint32_t i3 = 0u; i3 < d_ne[3]; ++i3) {
+        for (uint32_t i2 = 0u; i2 < d_ne[2]; ++i2) {
+            for (uint32_t i1 = 0u; i1 < d_ne[1]; ++i1) {
+                const uint64_t d_row = ((static_cast<uint64_t>(i3) * d_ne[2] + i2) * d_ne[1] + i1) * d_ne[0];
+                if (dim == 0u) {
+                    const uint64_t a_row = ((static_cast<uint64_t>(i3) * p.a_ne[2] + i2) * p.a_ne[1] + i1) * p.a_ne[0];
+                    const uint64_t b_row = ((static_cast<uint64_t>(i3) * p.b_ne[2] + i2) * p.b_ne[1] + i1) * p.b_ne[0];
+                    for (uint32_t i0 = 0u; i0 < p.a_ne[0]; ++i0) gD.SetValue(d_row + i0, gA.GetValue(a_row + i0));
+                    for (uint32_t i0 = 0u; i0 < p.b_ne[0]; ++i0) gD.SetValue(d_row + p.a_ne[0] + i0, gB.GetValue(b_row + i0));
+                } else {
+                    const bool use_b = (dim == 1u && i1 >= p.a_ne[1]) ||
+                                       (dim == 2u && i2 >= p.a_ne[2]) ||
+                                       (dim == 3u && i3 >= p.a_ne[3]);
+                    const uint32_t s1 = (use_b && dim == 1u) ? (i1 - p.a_ne[1]) : i1;
+                    const uint32_t s2 = (use_b && dim == 2u) ? (i2 - p.a_ne[2]) : i2;
+                    const uint32_t s3 = (use_b && dim == 3u) ? (i3 - p.a_ne[3]) : i3;
+                    const auto& gS = use_b ? gB : gA;
+                    const uint32_t* sne = use_b ? p.b_ne : p.a_ne;
+                    const uint64_t s_row = ((static_cast<uint64_t>(s3) * sne[2] + s2) * sne[1] + s1) * sne[0];
+                    (void)kAlign;
+                    for (uint32_t i0 = 0u; i0 < d_ne[0]; ++i0) gD.SetValue(d_row + i0, gS.GetValue(s_row + i0));
+                }
+            }
+        }
+    }
+}
+
+template <typename T>
+__aicore__ inline void repeat_4d_impl(const asckit_repeat4d_params_t& p) {
+    const uint64_t total_s = static_cast<uint64_t>(p.s_ne[0]) * p.s_ne[1] * p.s_ne[2] * p.s_ne[3];
+    const uint64_t total_d = static_cast<uint64_t>(p.d_ne[0]) * p.d_ne[1] * p.d_ne[2] * p.d_ne[3];
+    if (total_s == 0u || total_d == 0u) return;
+
+    AscendC::GlobalTensor<T> gS, gD;
+    gS.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(static_cast<uintptr_t>(p.src)), total_s);
+    gD.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(static_cast<uintptr_t>(p.dst)), total_d);
+
+    for (uint32_t i3 = 0u; i3 < p.d_ne[3]; ++i3) {
+        const uint32_t s3 = i3 % p.s_ne[3];
+        for (uint32_t i2 = 0u; i2 < p.d_ne[2]; ++i2) {
+            const uint32_t s2 = i2 % p.s_ne[2];
+            for (uint32_t i1 = 0u; i1 < p.d_ne[1]; ++i1) {
+                const uint32_t s1 = i1 % p.s_ne[1];
+                const uint64_t s_row = ((static_cast<uint64_t>(s3) * p.s_ne[2] + s2) * p.s_ne[1] + s1) * p.s_ne[0];
+                const uint64_t d_row = ((static_cast<uint64_t>(i3) * p.d_ne[2] + i2) * p.d_ne[1] + i1) * p.d_ne[0];
+                for (uint32_t i0 = 0u; i0 < p.d_ne[0]; ++i0) {
+                    gD.SetValue(d_row + i0, gS.GetValue(s_row + (i0 % p.s_ne[0])));
+                }
+            }
+        }
+    }
+}
+
+template <typename T>
+__aicore__ inline void pad_4d_impl(const asckit_pad4d_params_t& p) {
+    const uint64_t total_s = static_cast<uint64_t>(p.s_ne[0]) * p.s_ne[1] * p.s_ne[2] * p.s_ne[3];
+    const uint64_t total_d = static_cast<uint64_t>(p.d_ne[0]) * p.d_ne[1] * p.d_ne[2] * p.d_ne[3];
+    if (total_d == 0u) return;
+
+    AscendC::GlobalTensor<T> gS, gD;
+    gS.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(static_cast<uintptr_t>(p.src)), total_s);
+    gD.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(static_cast<uintptr_t>(p.dst)), total_d);
+
+    const T zero = static_cast<T>(0);
+    for (uint32_t i3 = 0u; i3 < p.d_ne[3]; ++i3) {
+        const bool in3 = (i3 >= p.lp[3] && i3 < p.lp[3] + p.s_ne[3]);
+        for (uint32_t i2 = 0u; i2 < p.d_ne[2]; ++i2) {
+            const bool in2 = in3 && (i2 >= p.lp[2] && i2 < p.lp[2] + p.s_ne[2]);
+            for (uint32_t i1 = 0u; i1 < p.d_ne[1]; ++i1) {
+                const bool in1 = in2 && (i1 >= p.lp[1] && i1 < p.lp[1] + p.s_ne[1]);
+                const uint64_t d_row = ((static_cast<uint64_t>(i3) * p.d_ne[2] + i2) * p.d_ne[1] + i1) * p.d_ne[0];
+                if (!in1) {
+                    for (uint32_t i0 = 0u; i0 < p.d_ne[0]; ++i0) gD.SetValue(d_row + i0, zero);
+                } else {
+                    const uint64_t s_row = (((static_cast<uint64_t>(i3 - p.lp[3]) * p.s_ne[2]) + (i2 - p.lp[2])) *
+                                            p.s_ne[1] + (i1 - p.lp[1])) * p.s_ne[0];
+                    for (uint32_t i0 = 0u; i0 < p.lp[0]; ++i0) gD.SetValue(d_row + i0, zero);
+                    for (uint32_t i0 = 0u; i0 < p.s_ne[0]; ++i0) gD.SetValue(d_row + p.lp[0] + i0, gS.GetValue(s_row + i0));
+                    for (uint32_t i0 = p.lp[0] + p.s_ne[0]; i0 < p.d_ne[0]; ++i0) gD.SetValue(d_row + i0, zero);
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__ __aicore__ void asckit_k_concat_4d_u16(asckit_concat4d_params_t p) { concat_4d_impl<uint16_t>(p); }
+extern "C" __global__ __aicore__ void asckit_k_concat_4d_u32(asckit_concat4d_params_t p) { concat_4d_impl<uint32_t>(p); }
+extern "C" __global__ __aicore__ void asckit_k_repeat_4d_u16(asckit_repeat4d_params_t p) { repeat_4d_impl<uint16_t>(p); }
+extern "C" __global__ __aicore__ void asckit_k_repeat_4d_u32(asckit_repeat4d_params_t p) { repeat_4d_impl<uint32_t>(p); }
+extern "C" __global__ __aicore__ void asckit_k_pad_4d_u16(asckit_pad4d_params_t p)       { pad_4d_impl<uint16_t>(p); }
+extern "C" __global__ __aicore__ void asckit_k_pad_4d_u32(asckit_pad4d_params_t p)       { pad_4d_impl<uint32_t>(p); }

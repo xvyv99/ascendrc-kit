@@ -254,6 +254,31 @@ typedef struct asckit_cont4d_params {
     uint64_t nb3;
 } asckit_cont4d_params_t;
 
+typedef struct asckit_concat4d_params {
+    uint64_t a;
+    uint64_t b;
+    uint64_t dst;
+    uint32_t a_ne[4];
+    uint32_t b_ne[4];
+    uint32_t dim;
+    uint32_t reserved;
+} asckit_concat4d_params_t;
+
+typedef struct asckit_repeat4d_params {
+    uint64_t src;
+    uint64_t dst;
+    uint32_t s_ne[4];
+    uint32_t d_ne[4];
+} asckit_repeat4d_params_t;
+
+typedef struct asckit_pad4d_params {
+    uint64_t src;
+    uint64_t dst;
+    uint32_t s_ne[4];
+    uint32_t d_ne[4];
+    uint32_t lp[4];
+} asckit_pad4d_params_t;
+
 #ifdef __cplusplus
 }  // extern "C"
 
@@ -278,6 +303,9 @@ ASCKIT_CHECK_ABI(asckit_softmax_params_t);
 ASCKIT_CHECK_ABI(asckit_flash_attn_params_t);
 ASCKIT_CHECK_ABI(asckit_rows_params_t);
 ASCKIT_CHECK_ABI(asckit_cont4d_params_t);
+ASCKIT_CHECK_ABI(asckit_concat4d_params_t);
+ASCKIT_CHECK_ABI(asckit_repeat4d_params_t);
+ASCKIT_CHECK_ABI(asckit_pad4d_params_t);
 
 #undef ASCKIT_CHECK_ABI
 #endif

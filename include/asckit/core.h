@@ -164,10 +164,12 @@ typedef enum asckit_unary_op {
     ASCKIT_UNARY_RELU    = 4,
     ASCKIT_UNARY_SIGMOID = 5,
     ASCKIT_UNARY_TANH    = 6,
-    ASCKIT_UNARY_EXP     = 7,
-    ASCKIT_UNARY_LOG     = 8,
-    ASCKIT_UNARY_NEG     = 9,
-    ASCKIT_UNARY_ABS     = 10,
+    ASCKIT_UNARY_EXP      = 7,
+    ASCKIT_UNARY_LOG      = 8,
+    ASCKIT_UNARY_NEG      = 9,
+    ASCKIT_UNARY_ABS      = 10,
+    ASCKIT_UNARY_SOFTPLUS = 11,
+    ASCKIT_UNARY_SGN      = 12,
 } asckit_unary_op_t;
 
 typedef enum asckit_glu_op {
@@ -201,6 +203,12 @@ ASCKIT_API asckit_status_t asckit_core_clamp_f32(asckit_ctx_t ctx,
                                                  float        lo,
                                                  float        hi);
 
+ASCKIT_API asckit_status_t asckit_core_fill(asckit_ctx_t ctx,
+                                            aclDataType  dtype,
+                                            void*        dst,
+                                            int64_t      n,
+                                            float        value);
+
 ASCKIT_API asckit_status_t asckit_core_unary(asckit_ctx_t      ctx,
                                              asckit_unary_op_t op,
                                              aclDataType       dtype,
@@ -232,6 +240,12 @@ ASCKIT_API asckit_status_t asckit_core_l2_norm_f32(asckit_ctx_t ctx,
                                                    const float* x,
                                                    float*       dst,
                                                    float        eps);
+
+ASCKIT_API asckit_status_t asckit_core_sum_rows_f32(asckit_ctx_t ctx,
+                                                    int64_t      rows,
+                                                    int64_t      cols,
+                                                    const float* x,
+                                                    float*       dst);
 
 ASCKIT_API asckit_status_t asckit_core_layer_norm_f32(asckit_ctx_t ctx,
                                                       int64_t      rows,
@@ -282,6 +296,24 @@ ASCKIT_API asckit_status_t asckit_core_set_rows(asckit_ctx_t ctx,
                                                 void*        dst,
                                                 int64_t      dst_rows,
                                                 int64_t      cols);
+
+ASCKIT_API asckit_status_t asckit_core_concat_4d(asckit_ctx_t  ctx,
+                                                 aclDataType   dtype,
+                                                 const void*   a, const int64_t a_ne[4],
+                                                 const void*   b, const int64_t b_ne[4],
+                                                 void*         dst,
+                                                 int32_t       dim);
+
+ASCKIT_API asckit_status_t asckit_core_repeat_4d(asckit_ctx_t  ctx,
+                                                 aclDataType   dtype,
+                                                 const void*   src, const int64_t s_ne[4],
+                                                 void*         dst, const int64_t d_ne[4]);
+
+ASCKIT_API asckit_status_t asckit_core_pad_4d(asckit_ctx_t  ctx,
+                                              aclDataType   dtype,
+                                              const void*   src, const int64_t s_ne[4],
+                                              void*         dst, const int64_t d_ne[4],
+                                              const int32_t lp[4]);
 
 #ifdef __cplusplus
 }  /* extern "C" */

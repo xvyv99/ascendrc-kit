@@ -17,8 +17,10 @@ static constexpr uint32_t kUnarySigmoid = 5;
 static constexpr uint32_t kUnaryTanh    = 6;
 static constexpr uint32_t kUnaryExp     = 7;
 static constexpr uint32_t kUnaryLog     = 8;
-static constexpr uint32_t kUnaryNeg     = 9;
-static constexpr uint32_t kUnaryAbs     = 10;
+static constexpr uint32_t kUnaryNeg      = 9;
+static constexpr uint32_t kUnaryAbs      = 10;
+static constexpr uint32_t kUnarySoftplus = 11;
+static constexpr uint32_t kUnarySgn      = 12;
 
 static constexpr uint32_t kGluSwiglu = 0;
 static constexpr uint32_t kGluGeglu  = 1;
@@ -154,6 +156,27 @@ __aicore__ inline void apply_unary_f32(const AscendC::LocalTensor<float>& dst,
         case kUnaryNeg:
             AscendC::Muls(dst, x, -1.0f, n);
             break;
+        case kUnarySoftplus:
+            // Numerically safe softplus(x): for x > 20, softplus(x) == x to FP32 precision.
+            AscendC::Mins(t1, x, 20.0f, n);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Exp(t1, t1, n);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Adds(t1, t1, 1.0f, n);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Ln(t1, t1, n);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Max(dst, t1, x, n);
+            break;
+        case kUnarySgn: {
+            AscendC::PipeBarrier<PIPE_ALL>();
+            for (uint32_t i = 0u; i < n; ++i) {
+                const float v = x.GetValue(i);
+                dst.SetValue(i, (v > 0.0f) ? 1.0f : ((v < 0.0f) ? -1.0f : 0.0f));
+            }
+            AscendC::PipeBarrier<PIPE_ALL>();
+            break;
+        }
         default:  // kUnaryAbs
             AscendC::Abs(dst, x, n);
             break;

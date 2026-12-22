@@ -83,6 +83,28 @@ ASCKIT_API asckit_status_t asckit_core_clamp_f32(asckit_ctx_t ctx,
     return launch_bundle(ctx, "elementwise", "asckit_k_clamp_f32", &p, sizeof(p));
 }
 
+ASCKIT_API asckit_status_t asckit_core_fill(asckit_ctx_t ctx,
+                                            aclDataType  dtype,
+                                            void*        dst,
+                                            int64_t      n,
+                                            float        value) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (dst == nullptr || n < 0) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_core_fill: invalid argument");
+    }
+    if (n == 0) return ASCKIT_OK;
+    if (dtype != ACL_FLOAT && dtype != ACL_FLOAT16) {
+        return ctx->fail(ASCKIT_ERR_UNSUPPORTED, "asckit_core_fill: unsupported dtype");
+    }
+    asckit_ewise_params_t p{};
+    p.dst     = dev_addr(dst);
+    p.rows    = 1;
+    p.cols    = static_cast<uint64_t>(n);
+    p.scalar0 = value;
+    return launch_bundle(ctx, "elementwise", dtype == ACL_FLOAT ? "asckit_k_fill_f32" : "asckit_k_fill_f16", &p, sizeof(p));
+}
+
 ASCKIT_API asckit_status_t asckit_core_unary(asckit_ctx_t      ctx,
                                              asckit_unary_op_t op,
                                              aclDataType       dtype,
@@ -95,7 +117,7 @@ ASCKIT_API asckit_status_t asckit_core_unary(asckit_ctx_t      ctx,
         return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_core_unary: invalid argument");
     }
     if (n == 0) return ASCKIT_OK;
-    if (static_cast<int>(op) < 0 || static_cast<int>(op) > 10) {
+    if (static_cast<int>(op) < 0 || static_cast<int>(op) > 12) {
         return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_core_unary: invalid op");
     }
     if (dtype != ACL_FLOAT && dtype != ACL_FLOAT16) {

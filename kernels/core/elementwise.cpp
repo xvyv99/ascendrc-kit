@@ -204,6 +204,39 @@ extern "C" __global__ __aicore__ void asckit_k_ewise_f16(asckit_ewise_params_t p
     ewise_impl<half>(p);
 }
 
+template <typename T>
+__aicore__ inline void fill_impl(const asckit_ewise_params_t& p) {
+    const uint64_t n = p.rows * p.cols;
+    if (n == 0u) return;
+
+    AscendC::TPipe pipe;
+    AscendC::TQue<AscendC::QuePosition::VECOUT, kBufNum> qOut;
+    pipe.InitBuffer(qOut, kBufNum, kEwiseTileElems * sizeof(T));
+
+    AscendC::GlobalTensor<T> gD;
+    gD.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(static_cast<uintptr_t>(p.dst)), n);
+
+    const T val = static_cast<T>(p.scalar0);
+    for (uint64_t off = 0u; off < n; off += kEwiseTileElems) {
+        const uint32_t cnt  = (n - off < kEwiseTileElems) ? static_cast<uint32_t>(n - off) : kEwiseTileElems;
+        const uint32_t cpad = asckit::hw::align_up_u32(cnt, 64u);
+        auto lOut = qOut.AllocTensor<T>();
+        AscendC::Duplicate(lOut, val, cpad);
+        qOut.EnQue(lOut);
+        lOut = qOut.template DeQue<T>();
+        store_slice(gD, off, lOut, cnt);
+        qOut.FreeTensor(lOut);
+    }
+}
+
+extern "C" __global__ __aicore__ void asckit_k_fill_f32(asckit_ewise_params_t p) {
+    fill_impl<float>(p);
+}
+
+extern "C" __global__ __aicore__ void asckit_k_fill_f16(asckit_ewise_params_t p) {
+    fill_impl<half>(p);
+}
+
 extern "C" __global__ __aicore__ void asckit_k_scale_f32(asckit_ewise_params_t p) {
     const uint64_t n = p.rows * p.cols;
     if (n == 0) return;
