@@ -756,24 +756,22 @@ __aicore__ inline void gemv_f16_bhead_impl(const asckit_gqa_gemv_params_t& p) {
                        static_cast<uint64_t>(p.n_heads) * p.stride_c + N);
 
     AscendC::TPipe pipe;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> bA, bB16, bBF32, bProd, bRedA, bOut;
-    pipe.InitBuffer(bA,    kMaxR2 * MAX_K * sizeof(float));
-    pipe.InitBuffer(bB16,  2 * kTileElems * sizeof(half));
-    pipe.InitBuffer(bBF32, kTileElems * sizeof(float));
-    pipe.InitBuffer(bProd, kTileElems * sizeof(float));
-    pipe.InitBuffer(bRedA, (kTileElems / 8u) * sizeof(float));
-    pipe.InitBuffer(bOut,  2 * 64 * sizeof(float));
+    AscendC::TBuf<AscendC::TPosition::VECCALC> bA, bB16, bBF32, bRed64, bOut;
+    pipe.InitBuffer(bA,     kMaxR2 * MAX_K * sizeof(float));
+    pipe.InitBuffer(bB16,   2 * kTileElems * sizeof(half));
+    pipe.InitBuffer(bBF32,  kTileElems * sizeof(float));
+    pipe.InitBuffer(bRed64, RN * 64u * sizeof(float));
+    pipe.InitBuffer(bOut,   2 * kMaxR2 * RN * sizeof(float));
 
     auto ubA      = bA.Get<float>();
     auto ubB16All = bB16.Get<half>();
     auto ubB16_0  = ubB16All[0];
     auto ubB16_1  = ubB16All[kTileElems];
     auto ubBF32   = bBF32.Get<float>();
-    auto ubProd   = bProd.Get<float>();
-    auto ubRedA   = bRedA.Get<float>();
+    auto ubRed64  = bRed64.Get<float>();
     auto ubOutAll = bOut.Get<float>();
     auto ubOut_0  = ubOutAll[0];
-    auto ubOut_1  = ubOutAll[64];
+    auto ubOut_1  = ubOutAll[kMaxR2 * RN];
 
     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
@@ -826,37 +824,100 @@ __aicore__ inline void gemv_f16_bhead_impl(const asckit_gqa_gemv_params_t& p) {
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(cev);
             AscendC::PipeBarrier<PIPE_V>();
 
-            const uint32_t r64 = tile_elems / 64u;
+            const uint32_t obuf = step & 1u;
+            const event_t  oev  = obuf ? EVENT_ID1 : EVENT_ID0;
+            auto ubOut = obuf ? ubOut_1 : ubOut_0;
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(oev);
+
+            const uint32_t kChunks = K / 64u;
+            __ubuf__ float* pB   = (__ubuf__ float*)ubBF32.GetPhyAddr();
+            __ubuf__ float* pRed = (__ubuf__ float*)ubRed64.GetPhyAddr();
+
+            // Zero-mem_bar fused dot-fold: K -> 64 floats per row, then 1 WholeReduceSum per head,
+            // and 1 batched 2D burst DataCopyPad per tile!
             for (uint32_t g = 0; g < r2; ++g) {
-                auto q_vec = ubA[g * MAX_K];
-                for (uint32_t r = 0; r < rows; ++r) {
-                    AscendC::Mul(ubProd[r * K], ubBF32[r * K], q_vec, K);
+                __ubuf__ float* pQ = (__ubuf__ float*)ubA[g * MAX_K].GetPhyAddr();
+                __VEC_SCOPE__ {
+                    vector_bool preg = pset_b32(PAT_ALL);
+                    if (kChunks == 4u) {
+                        vector_f32 q0, q1, q2, q3;
+                        vlds(q0, pQ,        0, NORM);
+                        vlds(q1, pQ + 64u,  0, NORM);
+                        vlds(q2, pQ + 128u, 0, NORM);
+                        vlds(q3, pQ + 192u, 0, NORM);
+                        for (uint16_t r = 0; r < rows; ++r) {
+                            const uint32_t bo = static_cast<uint32_t>(r) * 256u;
+                            vector_f32 b0, b1, b2, b3, acc, t;
+                            vlds(b0, pB + bo,        0, NORM);
+                            vlds(b1, pB + bo + 64u,  0, NORM);
+                            vlds(b2, pB + bo + 128u, 0, NORM);
+                            vlds(b3, pB + bo + 192u, 0, NORM);
+                            vmul(acc, b0, q0, preg, MODE_ZEROING);
+                            vmul(t,   b1, q1, preg, MODE_ZEROING);
+                            vadd(acc, acc, t, preg, MODE_ZEROING);
+                            vmul(t,   b2, q2, preg, MODE_ZEROING);
+                            vadd(acc, acc, t, preg, MODE_ZEROING);
+                            vmul(t,   b3, q3, preg, MODE_ZEROING);
+                            vadd(acc, acc, t, preg, MODE_ZEROING);
+                            vsts(acc, pRed + static_cast<uint32_t>(r) * 64u, 0, NORM_B32, preg);
+                        }
+                    } else if (kChunks == 2u) {
+                        vector_f32 q0, q1;
+                        vlds(q0, pQ,       0, NORM);
+                        vlds(q1, pQ + 64u, 0, NORM);
+                        for (uint16_t r = 0; r < rows; ++r) {
+                            const uint32_t bo = static_cast<uint32_t>(r) * 128u;
+                            vector_f32 b0, b1, acc, t;
+                            vlds(b0, pB + bo,       0, NORM);
+                            vlds(b1, pB + bo + 64u, 0, NORM);
+                            vmul(acc, b0, q0, preg, MODE_ZEROING);
+                            vmul(t,   b1, q1, preg, MODE_ZEROING);
+                            vadd(acc, acc, t, preg, MODE_ZEROING);
+                            vsts(acc, pRed + static_cast<uint32_t>(r) * 64u, 0, NORM_B32, preg);
+                        }
+                    } else {
+                        for (uint16_t r = 0; r < rows; ++r) {
+                            const uint32_t bo = static_cast<uint32_t>(r) * K;
+                            vector_f32 b0, q0, acc, t;
+                            vlds(b0, pB + bo, 0, NORM);
+                            vlds(q0, pQ,      0, NORM);
+                            vmul(acc, b0, q0, preg, MODE_ZEROING);
+                            for (uint32_t kc = 1u; kc < kChunks; ++kc) {
+                                vlds(b0, pB + bo + kc * 64u, 0, NORM);
+                                vlds(q0, pQ + kc * 64u,      0, NORM);
+                                vmul(t, b0, q0, preg, MODE_ZEROING);
+                                vadd(acc, acc, t, preg, MODE_ZEROING);
+                            }
+                            vsts(acc, pRed + static_cast<uint32_t>(r) * 64u, 0, NORM_B32, preg);
+                        }
+                    }
                 }
                 AscendC::PipeBarrier<PIPE_V>();
-
-                for (uint32_t c0 = 0; c0 < r64; c0 += 240u) {
-                    const uint32_t cnt = (r64 - c0 < 240u) ? (r64 - c0) : 240u;
-                    AscendC::BlockReduceSum(ubRedA[c0 * 8u], ubProd[c0 * 64u],
-                                            static_cast<int32_t>(cnt), 64, 1, 1, 8);
-                }
+                AscendC::WholeReduceSum(ubOut[g * RN], ubRed64, 64, static_cast<int32_t>(rows), 1, 1, 8);
                 AscendC::PipeBarrier<PIPE_V>();
-
-                const uint32_t obuf = step & 1u;
-                const event_t  oev  = obuf ? EVENT_ID1 : EVENT_ID0;
-                auto ubOut = obuf ? ubOut_1 : ubOut_0;
-
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(oev);
-                AscendC::WholeReduceSum(ubOut, ubRedA, static_cast<int32_t>(red_per_row),
-                                        static_cast<int32_t>(rows), 1, 1,
-                                        static_cast<int32_t>(red_per_row / 8u));
-                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(oev);
-                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(oev);
-
-                AscendC::DataCopyExtParams outP(1, rows * static_cast<uint32_t>(sizeof(float)), 0, 0, 0);
-                AscendC::DataCopyPad(gC[static_cast<uint64_t>(h0 + g) * p.stride_c + n0], ubOut, outP);
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(oev);
-                ++step;
             }
+
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(oev);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(oev);
+
+            const uint32_t row_bytes = rows * static_cast<uint32_t>(sizeof(float));
+            if (r2 > 1u && ((row_bytes & 31u) == 0u) && (p.stride_c >= rows) &&
+                (((p.stride_c - rows) * sizeof(float)) <= 0xFFFFFFFFu)) {
+                // Single 2D strided burst writes all r2 heads at once!
+                AscendC::DataCopyExtParams outP(
+                    static_cast<uint16_t>(r2), row_bytes,
+                    (RN * static_cast<uint32_t>(sizeof(float))) - row_bytes,
+                    static_cast<uint32_t>((p.stride_c - rows) * sizeof(float)), 0);
+                AscendC::DataCopyPad(gC[static_cast<uint64_t>(h0) * p.stride_c + n0], ubOut, outP);
+            } else {
+                AscendC::DataCopyExtParams outP(1, row_bytes, 0, 0, 0);
+                for (uint32_t g = 0; g < r2; ++g) {
+                    AscendC::DataCopyPad(gC[static_cast<uint64_t>(h0 + g) * p.stride_c + n0],
+                                         ubOut[g * RN], outP);
+                }
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(oev);
+            ++step;
         }
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);

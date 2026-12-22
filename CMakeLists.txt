@@ -236,6 +236,7 @@ asckit_add_kernel(
 
 asckit_add_kernel(
     NAME gated_delta_net
+    NO_AUTO_SYNC
     SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/llm/gated_delta_net.cpp"
     ENTRIES
         asckit_k_gated_delta_net_f32

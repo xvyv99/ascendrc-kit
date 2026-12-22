@@ -7,18 +7,19 @@ namespace {
 // Zero-mem_bar UB-resident Gated DeltaNet / KDA update helpers for S_v == 128!
 // M is stored transposed: M[j * 128 + i] = S[i][j].
 
-// Fused scalar decay + k-multiply (zero mem_bar, eliminates 64KB UB read + PipeBarrier!):
+// Fused scalar decay + k-multiply + 128->64 fold (zero mem_bar, halves tmp buffer 64KB->32KB
+// and eliminates PairReduceSum!):
 //   for j in 0..127:
 //     M[j, i] *= decay
-//     tmp[j, i] = M[j, i] * k[i]
+//     tmp64[j, 0..63] = M[j, 0..63]*k[0..63] + M[j, 64..127]*k[64..127]
 __aicore__ inline void gdn_decay_scalar_and_kmul_128(
     const AscendC::LocalTensor<float>& M,
-    const AscendC::LocalTensor<float>& tmp,
+    const AscendC::LocalTensor<float>& tmp64,
     const AscendC::LocalTensor<float>& k128,
     const AscendC::LocalTensor<float>& decay_arr,
     uint32_t decay_idx) {
     __ubuf__ float* pM = (__ubuf__ float*)M.GetPhyAddr();
-    __ubuf__ float* pT = (__ubuf__ float*)tmp.GetPhyAddr();
+    __ubuf__ float* pT = (__ubuf__ float*)tmp64.GetPhyAddr();
     __ubuf__ float* pK = (__ubuf__ float*)k128.GetPhyAddr();
     __ubuf__ float* pD = (__ubuf__ float*)decay_arr.GetPhyAddr();
     __VEC_SCOPE__ {
@@ -37,23 +38,20 @@ __aicore__ inline void gdn_decay_scalar_and_kmul_128(
             vsts(m1, pM + o + 64u, 0, NORM_B32, preg);
             vmul(t0, m0, k0, preg, MODE_ZEROING);
             vmul(t1, m1, k1, preg, MODE_ZEROING);
-            vsts(t0, pT + o,       0, NORM_B32, preg);
-            vsts(t1, pT + o + 64u, 0, NORM_B32, preg);
+            vadd(t0, t0, t1, preg, MODE_ZEROING);
+            vsts(t0, pT + static_cast<uint32_t>(j) * 64u, 0, NORM_B32, preg);
         }
     }
 }
 
-// Fused KDA vector decay + k-multiply (zero mem_bar):
-//   for j in 0..127:
-//     M[j, i] *= decay[i]
-//     tmp[j, i] = M[j, i] * k[i]
+// Fused KDA vector decay + k-multiply + 128->64 fold (zero mem_bar):
 __aicore__ inline void gdn_decay_vec_and_kmul_128(
     const AscendC::LocalTensor<float>& M,
-    const AscendC::LocalTensor<float>& tmp,
+    const AscendC::LocalTensor<float>& tmp64,
     const AscendC::LocalTensor<float>& k128,
     const AscendC::LocalTensor<float>& decay128) {
     __ubuf__ float* pM = (__ubuf__ float*)M.GetPhyAddr();
-    __ubuf__ float* pT = (__ubuf__ float*)tmp.GetPhyAddr();
+    __ubuf__ float* pT = (__ubuf__ float*)tmp64.GetPhyAddr();
     __ubuf__ float* pK = (__ubuf__ float*)k128.GetPhyAddr();
     __ubuf__ float* pD = (__ubuf__ float*)decay128.GetPhyAddr();
     __VEC_SCOPE__ {
@@ -73,8 +71,8 @@ __aicore__ inline void gdn_decay_vec_and_kmul_128(
             vsts(m1, pM + o + 64u, 0, NORM_B32, preg);
             vmul(t0, m0, k0, preg, MODE_ZEROING);
             vmul(t1, m1, k1, preg, MODE_ZEROING);
-            vsts(t0, pT + o,       0, NORM_B32, preg);
-            vsts(t1, pT + o + 64u, 0, NORM_B32, preg);
+            vadd(t0, t0, t1, preg, MODE_ZEROING);
+            vsts(t0, pT + static_cast<uint32_t>(j) * 64u, 0, NORM_B32, preg);
         }
     }
 }
@@ -105,19 +103,15 @@ __aicore__ inline void gdn_compute_delta_128(
     }
 }
 
-// Fused rank-1 update + output dot product:
-//   for j in 0..127:
-//     M[j, i] += delta[j] * k[i]
-//     tmp[j, i] = M[j, i] * q[i]
-// Zero mem_bar, zero intermediate PipeBarrier!
+// Fused rank-1 update + output dot product + 128->64 fold (zero mem_bar, halves tmp 64KB->32KB!):
 __aicore__ inline void gdn_update_and_qmul_128(
     const AscendC::LocalTensor<float>& M,
-    const AscendC::LocalTensor<float>& tmp,
+    const AscendC::LocalTensor<float>& tmp64,
     const AscendC::LocalTensor<float>& k128,
     const AscendC::LocalTensor<float>& q128,
     const AscendC::LocalTensor<float>& delta128) {
     __ubuf__ float* pM = (__ubuf__ float*)M.GetPhyAddr();
-    __ubuf__ float* pT = (__ubuf__ float*)tmp.GetPhyAddr();
+    __ubuf__ float* pT = (__ubuf__ float*)tmp64.GetPhyAddr();
     __ubuf__ float* pK = (__ubuf__ float*)k128.GetPhyAddr();
     __ubuf__ float* pQ = (__ubuf__ float*)q128.GetPhyAddr();
     __ubuf__ float* pD = (__ubuf__ float*)delta128.GetPhyAddr();
@@ -141,22 +135,17 @@ __aicore__ inline void gdn_update_and_qmul_128(
             vsts(m1, pM + o + 64u, 0, NORM_B32, preg);
             vmul(t0, m0, q0, preg, MODE_ZEROING);
             vmul(t1, m1, q1, preg, MODE_ZEROING);
-            vsts(t0, pT + o,       0, NORM_B32, preg);
-            vsts(t1, pT + o + 64u, 0, NORM_B32, preg);
+            vadd(t0, t0, t1, preg, MODE_ZEROING);
+            vsts(t0, pT + static_cast<uint32_t>(j) * 64u, 0, NORM_B32, preg);
         }
     }
 }
 
-// Fold 256 partial sums (2 per row of 128) -> 128 row sums via ONE PairReduceSum instruction!
-__aicore__ inline void fold_256_to_128(
-    const AscendC::LocalTensor<float>& dst128,
-    const AscendC::LocalTensor<float>& src256) {
-    AscendC::PairReduceSum(dst128, src256, 4, 64, 1, 1, 8);
-}
-
-// Fast UB-resident S_v == 128 path: 64 KB state stays 100% in UB across all n_tokens!
-// Batches kT=16 tokens per DMA burst, pre-exp's all scalar g[0..tb-1] in ONE vector Exp,
-// fuses decay+kmul and update+qmul, and eliminates ALL per-token PIPE_ALL & GetValue stalls!
+// Fast double-buffered UB-resident S_v == 128 path (requires NO_AUTO_SYNC):
+//   - Two 64 KB state buffers (ubM_0, ubM_1) run a strict 3-stage ring:
+//       MTE2 (prefetch head h+1) || V (update head h) || MTE3 (writeback head h-1)!
+//   - Fused 128->64 fold inside __VEC_SCOPE__ halves bTmp (64 KB -> 32 KB) and eliminates
+//     PairReduceSum, freeing UB for double-buffering (128+32+32+8+1 = 201 KB <= 248 KB).
 __aicore__ inline void gdn_d128_impl(const asckit_gdn_params_t& p) {
     constexpr uint32_t S   = 128u;
     constexpr uint32_t S2  = S * S;  // 16384 floats = 64 KB
@@ -170,6 +159,7 @@ __aicore__ inline void gdn_d128_impl(const asckit_gdn_params_t& p) {
     const uint32_t K_snap   = p.K_snap;
     const uint32_t kda      = p.g_is_vec;
     const uint64_t state_per_snap = static_cast<uint64_t>(n_seqs) * H_v * S2;
+    const uint32_t total_heads = n_seqs * H_v;
 
     AscendC::GlobalTensor<float> gQ, gK, gV, gG, gB, gSIn, gOutA, gOutS;
     gQ.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.q)));
@@ -181,21 +171,127 @@ __aicore__ inline void gdn_d128_impl(const asckit_gdn_params_t& p) {
     gOutA.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.out_attn)));
     gOutS.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.out_state)));
 
+    // Fast single-token decode path (Qwen4-35B-A3B: H_q=16, H_k=16, H_v=32, T=1, kda=0, K_snap=1):
+    // Preloads ALL q/k/v/g/beta ONCE, runs a single Exp(32), computes all 32 heads with zero
+    // per-head auxiliary DMA/sync stalls, and writes ALL out_attn in ONE burst!
+    if (n_tokens == 1u && n_seqs == 1u && kda == 0u && K_snap == 1u &&
+        H_q <= 16u && H_k <= 16u && H_v <= 32u &&
+        p.q_nb1 == S && p.k_nb1 == S && p.v_nb1 == S && p.g_nb1 == 1u && p.b_nb1 == 1u) {
+        AscendC::TPipe pipe;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> bM, bTmp, bQ, bK, bV, bG, bB, bD, bOut;
+        // UB: 128 + 32 + 8 + 8 + 16 + 0.25 + 0.25 + 0.5 + 16 = ~209 KB <= 248 KB.
+        pipe.InitBuffer(bM,   2u * S2 * sizeof(float));
+        pipe.InitBuffer(bTmp, S * 64u * sizeof(float));
+        pipe.InitBuffer(bQ,   H_q * S * sizeof(float));
+        pipe.InitBuffer(bK,   H_k * S * sizeof(float));
+        pipe.InitBuffer(bV,   H_v * S * sizeof(float));
+        pipe.InitBuffer(bG,   32u * sizeof(float));
+        pipe.InitBuffer(bB,   32u * sizeof(float));
+        pipe.InitBuffer(bD,   S * sizeof(float));
+        pipe.InitBuffer(bOut, H_v * S * sizeof(float));
+
+        auto ubMAll = bM.Get<float>();
+        auto ubM_0  = ubMAll[0];
+        auto ubM_1  = ubMAll[S2];
+        auto ubTmp  = bTmp.Get<float>();
+        auto ubQ    = bQ.Get<float>();
+        auto ubK    = bK.Get<float>();
+        auto ubV    = bV.Get<float>();
+        auto ubG    = bG.Get<float>();
+        auto ubB    = bB.Get<float>();
+        auto ubD    = bD.Get<float>();
+        auto ubOut  = bOut.Get<float>();
+
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
+
+        // Start head-0 state prefetch AND all q/k/v loads together!
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+        AscendC::DataCopy(ubM_0, gSIn[0], S2);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+        AscendC::DataCopy(ubQ, gQ[0], H_q * S);
+        AscendC::DataCopy(ubK, gK[0], H_k * S);
+        AscendC::DataCopy(ubV, gV[0], H_v * S);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
+
+        for (uint32_t i = 0u; i < H_v; ++i) {
+            ubG.SetValue(i, gG.GetValue(i));
+            ubB.SetValue(i, gB.GetValue(i));
+        }
+        AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
+        AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+
+        AscendC::Exp(ubG, ubG, (H_v + 7u) & ~7u);
+        AscendC::PipeBarrier<PIPE_V>();
+
+        for (uint32_t h = 0u; h < H_v; ++h) {
+            const uint32_t cur = h & 1u;
+            const event_t  cev = cur ? EVENT_ID1 : EVENT_ID0;
+            auto ubM = cur ? ubM_1 : ubM_0;
+
+            if (h + 1u < H_v) {
+                const uint32_t nxt = (h + 1u) & 1u;
+                const event_t  nev = nxt ? EVENT_ID1 : EVENT_ID0;
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(nev);
+                AscendC::DataCopy(nxt ? ubM_1 : ubM_0, gSIn[static_cast<uint64_t>(h + 1u) * S2], S2);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(nev);
+            }
+
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(cev);
+
+            auto qh = ubQ[(h % H_q) * S];
+            auto kh = ubK[(h % H_k) * S];
+            auto vh = ubV[h * S];
+            auto oh = ubOut[h * S];
+
+            gdn_decay_scalar_and_kmul_128(ubM, ubTmp, kh, ubG, h);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::WholeReduceSum(ubD, ubTmp, 64, 128, 1, 1, 8);
+            AscendC::PipeBarrier<PIPE_V>();
+            gdn_compute_delta_128(ubD, vh, ubB, h);
+            AscendC::PipeBarrier<PIPE_V>();
+
+            gdn_update_and_qmul_128(ubM, ubTmp, kh, qh, ubD);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::WholeReduceSum(oh, ubTmp, 64, 128, 1, 1, 8);
+            AscendC::PipeBarrier<PIPE_V>();
+
+            // Async state writeback overlaps immediately with next head!
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(cev);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(cev);
+            AscendC::DataCopy(gOutS[static_cast<uint64_t>(h) * S2], ubM, S2);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(cev);
+        }
+
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Muls(ubOut, ubOut, p.scale, H_v * S);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID2);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID2);
+        AscendC::DataCopy(gOutA[0], ubOut, H_v * S);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID2);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID2);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
+        return;
+    }
+
     AscendC::TPipe pipe;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> bM, bTmp, bQT, bKT, bVT, bGT, bBT, bD, bRed, bOutT;
-    // UB: 64 + 64 + 4*8 + 8 + 0.06 + 0.5 + 1 = ~170 KB << 248 KB.
-    pipe.InitBuffer(bM,    S2 * sizeof(float));
-    pipe.InitBuffer(bTmp,  S2 * sizeof(float));
+    AscendC::TBuf<AscendC::TPosition::VECCALC> bM, bTmp, bQT, bKT, bVT, bGT, bBT, bD, bOutT;
+    // UB: 128 + 32 + 4*8 + 0.06 + 0.5 + 8 = ~200.6 KB <= 248 KB.
+    pipe.InitBuffer(bM,    2u * S2 * sizeof(float));
+    pipe.InitBuffer(bTmp,  S * 64u * sizeof(float));
     pipe.InitBuffer(bQT,   kT * S * sizeof(float));
     pipe.InitBuffer(bKT,   kT * S * sizeof(float));
     pipe.InitBuffer(bVT,   kT * S * sizeof(float));
     pipe.InitBuffer(bGT,   kT * S * sizeof(float));
     pipe.InitBuffer(bBT,   kT * sizeof(float));
     pipe.InitBuffer(bD,    S * sizeof(float));
-    pipe.InitBuffer(bRed,  256u * sizeof(float));
     pipe.InitBuffer(bOutT, kT * S * sizeof(float));
 
-    auto ubM    = bM.Get<float>();
+    auto ubMAll = bM.Get<float>();
+    auto ubM_0  = ubMAll[0];
+    auto ubM_1  = ubMAll[S2];
     auto ubTmp  = bTmp.Get<float>();
     auto ubQT   = bQT.Get<float>();
     auto ubKT   = bKT.Get<float>();
@@ -203,151 +299,192 @@ __aicore__ inline void gdn_d128_impl(const asckit_gdn_params_t& p) {
     auto ubGT   = bGT.Get<float>();
     auto ubBT   = bBT.Get<float>();
     auto ubD    = bD.Get<float>();
-    auto ubRed  = bRed.Get<float>();
     auto ubOutT = bOutT.Get<float>();
     const AscendC::DataCopyPadExtParams<float> np{false, 0u, 0u, 0.0f};
 
-    for (uint32_t iv3 = 0u; iv3 < n_seqs; ++iv3) {
+    // 3-stage ring flags exclusively for ubM_0 (EVENT_ID0) and ubM_1 (EVENT_ID1).
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
+
+    // Prologue: prefetch head 0 state into ubM_0.
+    {
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+        AscendC::DataCopy(ubM_0, gSIn[0], S2);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+    }
+
+    for (uint32_t h_idx = 0u; h_idx < total_heads; ++h_idx) {
+        const uint32_t iv3 = h_idx / H_v;
+        const uint32_t iv1 = h_idx % H_v;
         const uint32_t iq3 = iv3 / p.rq3;
         const uint32_t ik3 = iv3 / p.rk3;
-        for (uint32_t iv1 = 0u; iv1 < H_v; ++iv1) {
-            const uint32_t iq1 = iv1 % H_q;
-            const uint32_t ik1 = iv1 % H_k;
+        const uint32_t iq1 = iv1 % H_q;
+        const uint32_t ik1 = iv1 % H_k;
 
-            const uint64_t s_in_off = static_cast<uint64_t>(iv3) * p.state_seq_stride +
-                                      static_cast<uint64_t>(iv1) * S2;
-            AscendC::DataCopy(ubM, gSIn[s_in_off], S2);
-            AscendC::PipeBarrier<PIPE_ALL>();
+        const uint32_t cur = h_idx & 1u;
+        const event_t  cev = cur ? EVENT_ID1 : EVENT_ID0;
+        auto ubM = cur ? ubM_1 : ubM_0;
 
-            for (uint32_t t0 = 0u; t0 < n_tokens; t0 += kT) {
-                const uint32_t tb = (n_tokens - t0 < kT) ? (n_tokens - t0) : kT;
-                const uint64_t q_base = static_cast<uint64_t>(iq3) * p.q_nb3 +
-                                        static_cast<uint64_t>(t0)  * p.q_nb2 +
-                                        static_cast<uint64_t>(iq1) * p.q_nb1;
-                const uint64_t k_base = static_cast<uint64_t>(ik3) * p.k_nb3 +
-                                        static_cast<uint64_t>(t0)  * p.k_nb2 +
-                                        static_cast<uint64_t>(ik1) * p.k_nb1;
-                const uint64_t v_base = static_cast<uint64_t>(iv3) * p.v_nb3 +
-                                        static_cast<uint64_t>(t0)  * p.v_nb2 +
-                                        static_cast<uint64_t>(iv1) * p.v_nb1;
-                const uint64_t g_base = static_cast<uint64_t>(iv3) * p.g_nb3 +
-                                        static_cast<uint64_t>(t0)  * p.g_nb2 +
-                                        static_cast<uint64_t>(iv1) * p.g_nb1;
-                const uint64_t b_base = static_cast<uint64_t>(iv3) * p.b_nb3 +
-                                        static_cast<uint64_t>(t0)  * p.b_nb2 +
-                                        static_cast<uint64_t>(iv1) * p.b_nb1;
+        // Overlap: prefetch head h_idx+1 state into the OTHER buffer right now!
+        if (h_idx + 1u < total_heads) {
+            const uint32_t nh  = h_idx + 1u;
+            const uint32_t niv3 = nh / H_v;
+            const uint32_t niv1 = nh % H_v;
+            const uint32_t nxt = nh & 1u;
+            const event_t  nev = nxt ? EVENT_ID1 : EVENT_ID0;
+            const uint64_t ns_in_off = static_cast<uint64_t>(niv3) * p.state_seq_stride +
+                                       static_cast<uint64_t>(niv1) * S2;
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(nev);
+            AscendC::DataCopy(nxt ? ubM_1 : ubM_0, gSIn[ns_in_off], S2);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(nev);
+        }
 
-                if (p.q_nb2 == S) {
-                    AscendC::DataCopy(ubQT, gQ[q_base], tb * S);
+        // Wait for current head's state DMA BEFORE entering vector loop!
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(cev);
+
+        for (uint32_t t0 = 0u; t0 < n_tokens; t0 += kT) {
+            const uint32_t tb = (n_tokens - t0 < kT) ? (n_tokens - t0) : kT;
+            const uint64_t q_base = static_cast<uint64_t>(iq3) * p.q_nb3 +
+                                    static_cast<uint64_t>(t0)  * p.q_nb2 +
+                                    static_cast<uint64_t>(iq1) * p.q_nb1;
+            const uint64_t k_base = static_cast<uint64_t>(ik3) * p.k_nb3 +
+                                    static_cast<uint64_t>(t0)  * p.k_nb2 +
+                                    static_cast<uint64_t>(ik1) * p.k_nb1;
+            const uint64_t v_base = static_cast<uint64_t>(iv3) * p.v_nb3 +
+                                    static_cast<uint64_t>(t0)  * p.v_nb2 +
+                                    static_cast<uint64_t>(iv1) * p.v_nb1;
+            const uint64_t g_base = static_cast<uint64_t>(iv3) * p.g_nb3 +
+                                    static_cast<uint64_t>(t0)  * p.g_nb2 +
+                                    static_cast<uint64_t>(iv1) * p.g_nb1;
+            const uint64_t b_base = static_cast<uint64_t>(iv3) * p.b_nb3 +
+                                    static_cast<uint64_t>(t0)  * p.b_nb2 +
+                                    static_cast<uint64_t>(iv1) * p.b_nb1;
+
+            if (p.q_nb2 == S) {
+                AscendC::DataCopy(ubQT, gQ[q_base], tb * S);
+            } else {
+                AscendC::DataCopyPad(ubQT, gQ[q_base],
+                                     AscendC::DataCopyExtParams{static_cast<uint16_t>(tb), S * 4u,
+                                                                static_cast<uint32_t>((p.q_nb2 - S) * 4u), 0u, 0u}, np);
+            }
+            if (p.k_nb2 == S) {
+                AscendC::DataCopy(ubKT, gK[k_base], tb * S);
+            } else {
+                AscendC::DataCopyPad(ubKT, gK[k_base],
+                                     AscendC::DataCopyExtParams{static_cast<uint16_t>(tb), S * 4u,
+                                                                static_cast<uint32_t>((p.k_nb2 - S) * 4u), 0u, 0u}, np);
+            }
+            if (p.v_nb2 == S) {
+                AscendC::DataCopy(ubVT, gV[v_base], tb * S);
+            } else {
+                AscendC::DataCopyPad(ubVT, gV[v_base],
+                                     AscendC::DataCopyExtParams{static_cast<uint16_t>(tb), S * 4u,
+                                                                static_cast<uint32_t>((p.v_nb2 - S) * 4u), 0u, 0u}, np);
+            }
+            if (kda != 0u) {
+                if (p.g_nb2 == S) {
+                    AscendC::DataCopy(ubGT, gG[g_base], tb * S);
                 } else {
-                    AscendC::DataCopyPad(ubQT, gQ[q_base],
+                    AscendC::DataCopyPad(ubGT, gG[g_base],
                                          AscendC::DataCopyExtParams{static_cast<uint16_t>(tb), S * 4u,
-                                                                    static_cast<uint32_t>((p.q_nb2 - S) * 4u), 0u, 0u}, np);
+                                                                    static_cast<uint32_t>((p.g_nb2 - S) * 4u), 0u, 0u}, np);
                 }
-                if (p.k_nb2 == S) {
-                    AscendC::DataCopy(ubKT, gK[k_base], tb * S);
-                } else {
-                    AscendC::DataCopyPad(ubKT, gK[k_base],
-                                         AscendC::DataCopyExtParams{static_cast<uint16_t>(tb), S * 4u,
-                                                                    static_cast<uint32_t>((p.k_nb2 - S) * 4u), 0u, 0u}, np);
-                }
-                if (p.v_nb2 == S) {
-                    AscendC::DataCopy(ubVT, gV[v_base], tb * S);
-                } else {
-                    AscendC::DataCopyPad(ubVT, gV[v_base],
-                                         AscendC::DataCopyExtParams{static_cast<uint16_t>(tb), S * 4u,
-                                                                    static_cast<uint32_t>((p.v_nb2 - S) * 4u), 0u, 0u}, np);
-                }
-                if (kda != 0u) {
-                    if (p.g_nb2 == S) {
-                        AscendC::DataCopy(ubGT, gG[g_base], tb * S);
-                    } else {
-                        AscendC::DataCopyPad(ubGT, gG[g_base],
-                                             AscendC::DataCopyExtParams{static_cast<uint16_t>(tb), S * 4u,
-                                                                        static_cast<uint32_t>((p.g_nb2 - S) * 4u), 0u, 0u}, np);
-                    }
-                } else {
-                    for (uint32_t i = 0u; i < tb; ++i) {
-                        ubGT.SetValue(i, gG.GetValue(g_base + static_cast<uint64_t>(i) * p.g_nb2));
-                    }
-                }
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
+
+            if (kda == 0u) {
                 for (uint32_t i = 0u; i < tb; ++i) {
-                    ubBT.SetValue(i, gB.GetValue(b_base + static_cast<uint64_t>(i) * p.b_nb2));
+                    ubGT.SetValue(i, gG.GetValue(g_base + static_cast<uint64_t>(i) * p.g_nb2));
                 }
-                AscendC::PipeBarrier<PIPE_ALL>();
+            }
+            for (uint32_t i = 0u; i < tb; ++i) {
+                ubBT.SetValue(i, gB.GetValue(b_base + static_cast<uint64_t>(i) * p.b_nb2));
+            }
+            AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
+            AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+
+            if (kda != 0u) {
+                AscendC::Exp(ubGT, ubGT, tb * S);
+            } else {
+                const uint32_t tb_p8 = (tb + 7u) & ~7u;
+                AscendC::Exp(ubGT, ubGT, tb_p8);
+            }
+            AscendC::PipeBarrier<PIPE_V>();
+
+            for (uint32_t ti = 0u; ti < tb; ++ti) {
+                const uint32_t t  = t0 + ti;
+                const uint32_t to = ti * S;
+                auto ubQ   = ubQT[to];
+                auto ubK   = ubKT[to];
+                auto ubV   = ubVT[to];
+                auto ubOut = ubOutT[to];
 
                 if (kda != 0u) {
-                    AscendC::Exp(ubGT, ubGT, tb * S);
+                    gdn_decay_vec_and_kmul_128(ubM, ubTmp, ubK, ubGT[to]);
                 } else {
-                    const uint32_t tb_p8 = (tb + 7u) & ~7u;
-                    AscendC::Exp(ubGT, ubGT, tb_p8);
+                    gdn_decay_scalar_and_kmul_128(ubM, ubTmp, ubK, ubGT, ti);
                 }
                 AscendC::PipeBarrier<PIPE_V>();
+                AscendC::WholeReduceSum(ubD, ubTmp, 64, 128, 1, 1, 8);
+                AscendC::PipeBarrier<PIPE_V>();
+                gdn_compute_delta_128(ubD, ubV, ubBT, ti);
+                AscendC::PipeBarrier<PIPE_V>();
 
-                for (uint32_t ti = 0u; ti < tb; ++ti) {
-                    const uint32_t t  = t0 + ti;
-                    const uint32_t to = ti * S;
-                    auto ubQ   = ubQT[to];
-                    auto ubK   = ubKT[to];
-                    auto ubV   = ubVT[to];
-                    auto ubOut = ubOutT[to];
+                gdn_update_and_qmul_128(ubM, ubTmp, ubK, ubQ, ubD);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::WholeReduceSum(ubOut, ubTmp, 64, 128, 1, 1, 8);
+                AscendC::PipeBarrier<PIPE_V>();
 
-                    if (kda != 0u) {
-                        gdn_decay_vec_and_kmul_128(ubM, ubTmp, ubK, ubGT[to]);
-                    } else {
-                        gdn_decay_scalar_and_kmul_128(ubM, ubTmp, ubK, ubGT, ti);
-                    }
-                    AscendC::PipeBarrier<PIPE_V>();
-
-                    AscendC::WholeReduceSum(ubRed[0],   ubTmp[0],       64, 128, 1, 1, 8);
-                    AscendC::WholeReduceSum(ubRed[128], ubTmp[128*64],  64, 128, 1, 1, 8);
-                    AscendC::PipeBarrier<PIPE_V>();
-                    fold_256_to_128(ubD, ubRed);
-                    AscendC::PipeBarrier<PIPE_V>();
-                    gdn_compute_delta_128(ubD, ubV, ubBT, ti);
-                    AscendC::PipeBarrier<PIPE_V>();
-
-                    gdn_update_and_qmul_128(ubM, ubTmp, ubK, ubQ, ubD);
-                    AscendC::PipeBarrier<PIPE_V>();
-                    AscendC::WholeReduceSum(ubRed[0],   ubTmp[0],       64, 128, 1, 1, 8);
-                    AscendC::WholeReduceSum(ubRed[128], ubTmp[128*64],  64, 128, 1, 1, 8);
-                    AscendC::PipeBarrier<PIPE_V>();
-                    fold_256_to_128(ubOut, ubRed);
-                    AscendC::PipeBarrier<PIPE_V>();
-
-                    if (K_snap > 1u) {
-                        const uint32_t target_slot = n_tokens - 1u - t;
-                        if (target_slot < K_snap) {
-                            AscendC::PipeBarrier<PIPE_ALL>();
-                            const uint64_t so = static_cast<uint64_t>(target_slot) * state_per_snap +
-                                                (static_cast<uint64_t>(iv3) * H_v + iv1) * S2;
-                            AscendC::DataCopy(gOutS[so], ubM, S2);
-                            AscendC::PipeBarrier<PIPE_ALL>();
-                        }
+                if (K_snap > 1u) {
+                    const uint32_t target_slot = n_tokens - 1u - t;
+                    if (target_slot < K_snap) {
+                        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID2);
+                        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID2);
+                        const uint64_t so = static_cast<uint64_t>(target_slot) * state_per_snap +
+                                            (static_cast<uint64_t>(iv3) * H_v + iv1) * S2;
+                        AscendC::DataCopy(gOutS[so], ubM, S2);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
                     }
                 }
-
-                AscendC::Muls(ubOutT, ubOutT, p.scale, tb * S);
-                AscendC::PipeBarrier<PIPE_ALL>();
-                const uint64_t o_base = (static_cast<uint64_t>(iv3) * n_tokens * H_v +
-                                         static_cast<uint64_t>(t0) * H_v + iv1) * S;
-                if (H_v == 1u || tb == 1u) {
-                    AscendC::DataCopy(gOutA[o_base], ubOutT, tb * S);
-                } else {
-                    const uint32_t dst_gap = (H_v - 1u) * S * 4u;
-                    AscendC::DataCopyPad(gOutA[o_base], ubOutT,
-                                         AscendC::DataCopyExtParams{static_cast<uint16_t>(tb), S * 4u, 0u, dst_gap, 0u});
-                }
-                AscendC::PipeBarrier<PIPE_ALL>();
             }
 
-            if (K_snap == 1u) {
-                const uint64_t so = (static_cast<uint64_t>(iv3) * H_v + iv1) * S2;
-                AscendC::DataCopy(gOutS[so], ubM, S2);
-                AscendC::PipeBarrier<PIPE_ALL>();
+            AscendC::Muls(ubOutT, ubOutT, p.scale, tb * S);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID2);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID2);
+            const uint64_t o_base = (static_cast<uint64_t>(iv3) * n_tokens * H_v +
+                                     static_cast<uint64_t>(t0) * H_v + iv1) * S;
+            if (H_v == 1u || tb == 1u) {
+                AscendC::DataCopy(gOutA[o_base], ubOutT, tb * S);
+            } else {
+                const uint32_t dst_gap = (H_v - 1u) * S * 4u;
+                AscendC::DataCopyPad(gOutA[o_base], ubOutT,
+                                     AscendC::DataCopyExtParams{static_cast<uint16_t>(tb), S * 4u, 0u, dst_gap, 0u});
             }
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
+            // Ensure subsequent t0 chunks or heads do not overwrite ubQT/KT/VT/GT/BT while V still reads them.
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        }
+
+        if (K_snap == 1u) {
+            // Asynchronous state writeback overlaps with next head's vector compute!
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(cev);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(cev);
+            const uint64_t so = (static_cast<uint64_t>(iv3) * H_v + iv1) * S2;
+            AscendC::DataCopy(gOutS[so], ubM, S2);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(cev);
+        } else {
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(cev);
         }
     }
+
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
 }
 
 // General fallback for arbitrary S_v <= 128 (still keeps state resident in UB!).

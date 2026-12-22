@@ -206,6 +206,39 @@ __aicore__ inline void gemv_q4_i4nz_dispatch_impl(
                              total_jobs);
     }
 
+    // Pre-quantize ALL n_b rows of A into L1 once when they all fit in bufA1 (16 halves = 128 KB)
+    // and a_sc_eo/a_zp_eo (256 floats each). Eliminates 7x wait_q4_stream_flags() pipeline drains
+    // on Qwen4 IQ3_S down_exps (n_b=8, K=512 -> 8 halves = 64 KB)!
+    const bool prequant_all = (id_p != nullptr) &&
+                              (id_p->n_tokens == 1u) &&
+                              (id_p->n_b > 1u) &&
+                              (id_p->n_b * nHalves <= 16u);
+    const uint32_t a_row_l1_elems = nHalves * kHalfBlks * BM * 32u;
+    const uint32_t a_row_sc_elems = nHalves * kHalfBlks;
+    if (prequant_all) {
+        for (uint32_t r = 0u; r < id_p->n_b; ++r) {
+            const uint64_t a_base = id_p->A_f32 + static_cast<uint64_t>(r) * K * sizeof(float);
+            AscendC::GlobalTensor<float> gA;
+            gA.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(a_base)), K);
+            quantize_a_q4_to_l1<kOdd>(gA, a1[r * a_row_l1_elems], ubScF_0, ubUnp_i8, ubASc,
+                                      nHalves, a_sc_eo + r * a_row_sc_elems, a_zp_eo + r * a_row_sc_elems);
+        }
+        AscendC::Duplicate(ubMask, static_cast<uint16_t>(0x0F0Fu), 128u);
+        AscendC::PipeBarrier<PIPE_V>();
+        a_loaded = true;
+    }
+
+    // Cache expert IDs up front for indexed single-token MoE so we can overlap job+1 tile-0
+    // GM->UB DMA across the tail of job!
+    int32_t eids_cache[32];
+    const bool has_eids_cache = (id_p != nullptr) && (total_jobs <= 32u);
+    if (has_eids_cache) {
+        for (uint32_t j = 0u; j < total_jobs; ++j) {
+            eids_cache[j] = gIds.GetValue(j);
+        }
+    }
+    bool prefetched_slot0 = false;
+
     for (uint32_t job = 0u; job < total_jobs; ++job) {
         uint32_t N = 0u;
         uint64_t qs_addr = 0u, sc_addr = 0u, c_addr = 0u;
@@ -221,10 +254,11 @@ __aicore__ inline void gemv_q4_i4nz_dispatch_impl(
         } else {
             const uint32_t t    = job / id_p->n_used;
             const uint32_t slot = job % id_p->n_used;
-            const int32_t  eid  = gIds.GetValue(job);
+            const int32_t  eid  = has_eids_cache ? eids_cache[job] : gIds.GetValue(job);
             N      = id_p->N;
             c_addr = id_p->C_f32 + static_cast<uint64_t>(job) * N * sizeof(float);
             if (eid < 0 || static_cast<uint32_t>(eid) >= id_p->n_expert) {
+                prefetched_slot0 = false;
                 if (flags_live) {
                     wait_q4_stream_flags();
                     flags_live = false;
@@ -246,11 +280,12 @@ __aicore__ inline void gemv_q4_i4nz_dispatch_impl(
             sc_addr = id_p->B_sc_base + static_cast<uint64_t>(eid) * id_p->b_sc_stride * sizeof(half);
         }
 
-        if (!a_loaded || a_row != prev_a_row) {
+        if (!prequant_all && (!a_loaded || a_row != prev_a_row)) {
             if (flags_live) {
                 wait_q4_stream_flags();
                 flags_live = false;
             }
+            prefetched_slot0 = false;
             const uint64_t a_base = mp_in ? mp_in->A_f32 : (id_p->A_f32 + static_cast<uint64_t>(a_row) * K * sizeof(float));
             AscendC::GlobalTensor<float> gA;
             gA.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(a_base)), K);
@@ -260,6 +295,26 @@ __aicore__ inline void gemv_q4_i4nz_dispatch_impl(
             a_loaded = true;
             prev_a_row = a_row;
         }
+        const uint32_t a_l1_base = prequant_all ? (a_row * a_row_l1_elems) : 0u;
+        const float*   sc_eo_cur = prequant_all ? (a_sc_eo + a_row * a_row_sc_elems) : a_sc_eo;
+        const float*   zp_eo_cur = prequant_all ? (a_zp_eo + a_row * a_row_sc_elems) : a_zp_eo;
+
+        // Check whether next job can have its tile-0 GM->UB prefetched during this job's tail.
+        bool can_prefetch_next = false;
+        uint64_t next_qs_addr = 0u, next_sc_addr = 0u;
+        if (has_eids_cache && (job + 1u < total_jobs) && (id_p->N / BN) <= kNTB && (nHalves * (id_p->N / BN)) >= 2u && ((nHalves * (id_p->N / BN)) & 1u) == 0u) {
+            const uint32_t nt_next = (job + 1u) / id_p->n_used;
+            const uint32_t ns_next = (job + 1u) % id_p->n_used;
+            const uint32_t nb_next = (id_p->n_b == 1u) ? 0u : ns_next;
+            const uint32_t na_row  = nt_next * id_p->n_b + nb_next;
+            const int32_t  neid    = eids_cache[job + 1u];
+            if (neid >= 0 && static_cast<uint32_t>(neid) < id_p->n_expert && (prequant_all || na_row == a_row)) {
+                can_prefetch_next = true;
+                next_qs_addr = id_p->B_qs_base + static_cast<uint64_t>(neid) * id_p->b_qs_stride;
+                next_sc_addr = id_p->B_sc_base + static_cast<uint64_t>(neid) * id_p->b_sc_stride * sizeof(half);
+            }
+        }
+
         if (!flags_live) {
             set_q4_stream_flags();
             flags_live = true;
@@ -285,21 +340,24 @@ __aicore__ inline void gemv_q4_i4nz_dispatch_impl(
 
         // Prologue: prefetch step 0 & unpack step 0 into b1_0 + load a2_cur via qA2 for kh=0!
         auto a2_cur = qA2.template AllocTensor<int8_t>();
-        AscendC::LoadData(a2_cur, a1[0],
+        AscendC::LoadData(a2_cur, a1[a_l1_base],
                           AscendC::LoadData2DParams(0, static_cast<uint16_t>(kHalfBlks), 1, 0, 0, false, 0));
         qA2.EnQue(a2_cur);
         for (uint32_t i = 0u; i < kHalfBlks; ++i) {
-            AscendC::Duplicate(ubAScBrcb_0[i * BN], a_sc_eo[i], BN);
-            AscendC::Duplicate(ubZpBrcb_0[i * BN],  a_zp_eo[i], BN);
+            AscendC::Duplicate(ubAScBrcb_0[i * BN], sc_eo_cur[i], BN);
+            AscendC::Duplicate(ubZpBrcb_0[i * BN],  zp_eo_cur[i], BN);
         }
         AscendC::PipeBarrier<PIPE_V>();
 
         {
             const uint64_t h0_idx = static_cast<uint64_t>(nb) * nHalves;
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
-            AscendC::DataCopy(ubP_0,   gQs[h0_idx * kHalfU16], kHalfU16);
-            AscendC::DataCopy(ubScH_0, gSc[h0_idx * kHalfSc],  kHalfSc);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+            if (!prefetched_slot0) {
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+                AscendC::DataCopy(ubP_0,   gQs[h0_idx * kHalfU16], kHalfU16);
+                AscendC::DataCopy(ubScH_0, gSc[h0_idx * kHalfSc],  kHalfSc);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+            }
+            prefetched_slot0 = false;
             if (batch_steps > 1u) {
                 const uint32_t nkh    = 1u / nt_cnt;
                 const uint32_t nni    = 1u % nt_cnt;
@@ -386,7 +444,7 @@ __aicore__ inline void gemv_q4_i4nz_dispatch_impl(
             if (kh_switch) {
                 qA2.FreeTensor(a2_cur);
                 auto a2_nxt = qA2.template AllocTensor<int8_t>();
-                AscendC::LoadData(a2_nxt, a1[nkh * kHalfBlks * BM * 32u],
+                AscendC::LoadData(a2_nxt, a1[a_l1_base + nkh * kHalfBlks * BM * 32u],
                                   AscendC::LoadData2DParams(0, static_cast<uint16_t>(kHalfBlks), 1, 0, 0, false, 0));
                 qA2.EnQue(a2_nxt);
             }
@@ -413,8 +471,8 @@ __aicore__ inline void gemv_q4_i4nz_dispatch_impl(
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(nev);
                 if (kh_switch) {
                     for (uint32_t i = 0u; i < kHalfBlks; ++i) {
-                        AscendC::Duplicate(asc_nxt[i * BN], a_sc_eo[nkh * kHalfBlks + i], BN);
-                        AscendC::Duplicate(zp_nxt[i * BN],  a_zp_eo[nkh * kHalfBlks + i], BN);
+                        AscendC::Duplicate(asc_nxt[i * BN], sc_eo_cur[nkh * kHalfBlks + i], BN);
+                        AscendC::Duplicate(zp_nxt[i * BN],  zp_eo_cur[nkh * kHalfBlks + i], BN);
                     }
                 }
                 AscendC::PipeBarrier<PIPE_V>();
@@ -433,6 +491,17 @@ __aicore__ inline void gemv_q4_i4nz_dispatch_impl(
                     AscendC::DataCopy(nnsl ? ubScH_1 : ubScH_0, gSc[nnh_idx * kHalfSc],  kHalfSc);
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(nnev);
                 }
+            } else if (can_prefetch_next) {
+                // Overlap job+1 tile-0 GM->UB DMA into slot 0 across job's final Cube+Fixpipe+epilogue!
+                AscendC::GlobalTensor<uint16_t> gNextQs;
+                AscendC::GlobalTensor<half>     gNextSc;
+                gNextQs.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(static_cast<uintptr_t>(next_qs_addr)), kHalfU16);
+                gNextSc.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(static_cast<uintptr_t>(next_sc_addr)), kHalfSc);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+                AscendC::DataCopy(ubP_0,   gNextQs[0], kHalfU16);
+                AscendC::DataCopy(ubScH_0, gNextSc[0], kHalfSc);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+                prefetched_slot0 = true;
             }
 
             // 3. Drain ALL 16 Fixpipes (1 KB contiguous) and run 1-shot 2048-elem epilogue!
