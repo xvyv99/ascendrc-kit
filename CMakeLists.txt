@@ -111,6 +111,7 @@ asckit_add_kernel(
         asckit_k_unary_f16
         asckit_k_glu_f32
         asckit_k_glu_f16
+        asckit_k_unary_mul_add_f32
 )
 
 asckit_add_kernel(

@@ -643,8 +643,8 @@ ASCKIT_API asckit_status_t asckit_ggml_mul_mat_id_kquant_planar_f32(asckit_ctx_t
 
 #ifdef ASCKIT_HAS_ARM_SDOT_FP16
     // Zero-copy hybrid MoE MUL_MAT_ID (Qwen4-35B-A3B!): accelerates every active expert row split
-    // for both decode (n_tokens=1) and MTP verify (n_tokens=2..8)!
-    if (n_tokens >= 1 && n_tokens <= 8 && N >= 512 && (N * K) >= (512LL * 1024LL) && HybridPool::enabled()) {
+    // for decode (n_tokens=1), MTP verify (n_tokens=2..8), and short prefill (n_tokens<=64)!
+    if (n_tokens >= 1 && n_tokens <= 64 && N >= 512 && (N * K) >= (512LL * 1024LL) && HybridPool::enabled()) {
         double frac = (kind == ASCKIT_KQUANT_Q6_K)
             ? HybridPool::env_frac("ASCKIT_HYBRID_Q6_FRAC", 0.65)
             : HybridPool::env_frac("ASCKIT_HYBRID_Q4_FRAC", 0.72);

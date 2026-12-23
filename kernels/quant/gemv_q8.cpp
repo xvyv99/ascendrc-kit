@@ -1520,6 +1520,108 @@ extern "C" __global__ __aicore__ void asckit_k_gemv_q8_0_planar(asckit_quant_gem
             return;
         }
     }
+    if (M == 1u && N > 0u && N <= 4u && K == 8192u) {
+        constexpr uint32_t kMaxR = 4u;
+        constexpr uint32_t kK    = 8192u;
+        constexpr uint32_t kBlks = kK / 32u;  // 256
+        const uint32_t tile_elems = N * kK;
+        const uint32_t total_sc   = N * kBlks;
+        const uint32_t sc_pad     = asckit::hw::align_up_u32(total_sc, 64u);
+
+        AscendC::TPipe pipe;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> bAF32, bTmp, bA16, bQs, bBF16, bScH, bScF;
+        AscendC::TBuf<AscendC::TPosition::VECCALC> bRed16, bRed8, bRed32, bWork, bRedF, bOut;
+        // Total UB: 32+32+16+32+64+2+4+4+2+4+4+0.25+0.25 = 196.5 KB <= 248 KB
+        pipe.InitBuffer(bAF32,  kK * sizeof(float));
+        pipe.InitBuffer(bTmp,   kK * sizeof(float));
+        pipe.InitBuffer(bA16,   kK * sizeof(half));
+        pipe.InitBuffer(bQs,    kMaxR * kK * sizeof(int8_t));
+        pipe.InitBuffer(bBF16,  kMaxR * kK * sizeof(half));
+        pipe.InitBuffer(bScH,   kMaxR * kBlks * sizeof(half));
+        pipe.InitBuffer(bScF,   kMaxR * kBlks * sizeof(float));
+        pipe.InitBuffer(bRed16, (kMaxR * kK / 16u) * sizeof(half));
+        pipe.InitBuffer(bRed8,  kMaxR * kBlks * sizeof(half));
+        pipe.InitBuffer(bRed32, kMaxR * kBlks * sizeof(float));
+        pipe.InitBuffer(bWork,  1024u * sizeof(float));
+        pipe.InitBuffer(bRedF,  64u * sizeof(float));
+        pipe.InitBuffer(bOut,   64u * sizeof(float));
+
+        auto ubAF32  = bAF32.Get<float>();
+        auto ubTmp   = bTmp.Get<float>();
+        auto ubA16   = bA16.Get<half>();
+        auto ubQs    = bQs.Get<int8_t>();
+        auto ubBF16  = bBF16.Get<half>();
+        auto ubScH   = bScH.Get<half>();
+        auto ubScF   = bScF.Get<float>();
+        auto ubRed16 = bRed16.Get<half>();
+        auto ubRed8  = bRed8.Get<half>();
+        auto ubRed32 = bRed32.Get<float>();
+        auto ubWork  = bWork.Get<float>();
+        auto ubRedF  = bRedF.Get<float>();
+        auto ubOut   = bOut.Get<float>();
+
+        // Issue ALL 3 GM->UB DMAs back-to-back in ONE shot!
+        AscendC::DataCopy(ubAF32, gA[0],  kK);
+        AscendC::DataCopy(ubQs,   gQs[0], tile_elems);
+        AscendC::DataCopy(ubScH,  gSc[0], total_sc);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+
+        AscendC::Abs(ubTmp, ubAF32, kK);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::ReduceMax(ubRedF, ubTmp, ubWork, kK);
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        const float a_max   = ubRedF.GetValue(0);
+        const float a_scale = (a_max > 0.0f) ? a_max : 1.0f;
+        const float a_inv   = 1.0f / a_scale;
+
+        AscendC::Muls(ubTmp, ubAF32, a_inv, kK);
+        AscendC::Cast(ubScF, ubScH, AscendC::RoundMode::CAST_NONE, sc_pad);
+        AscendC::Cast(ubBF16, ubQs, AscendC::RoundMode::CAST_NONE, tile_elems);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Cast(ubA16, ubTmp, AscendC::RoundMode::CAST_RINT, kK);
+        AscendC::PipeBarrier<PIPE_V>();
+        for (uint32_t r = 0u; r < N; ++r) {
+            AscendC::Mul(ubBF16[r * kK], ubBF16[r * kK], ubA16, kK);
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+        const uint32_t r128 = tile_elems / 128u;
+        for (uint32_t c0 = 0u; c0 < r128; c0 += 240u) {
+            const uint32_t cnt = (r128 - c0 < 240u) ? (r128 - c0) : 240u;
+            AscendC::BlockReduceSum(ubRed16[c0 * 8u], ubBF16[c0 * 128u],
+                                    static_cast<int32_t>(cnt), 128, 1, 1, 8);
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+        const uint32_t e16 = tile_elems / 16u;
+        AscendC::PairReduceSum(ubRed8, ubRed16,
+                               static_cast<int32_t>((e16 + 127u) / 128u), 128, 1, 1, 8);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Cast(ubRed32, ubRed8, AscendC::RoundMode::CAST_NONE, sc_pad);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Mul(ubRed32, ubRed32, ubScF, sc_pad);
+        AscendC::PipeBarrier<PIPE_V>();
+        for (uint32_t r = 0u; r < N; ++r) {
+            const uint32_t b = r * kBlks;
+            AscendC::Add(ubRed32[b], ubRed32[b], ubRed32[b + 128u], 128u);
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+        for (uint32_t r = 0u; r < N; ++r) {
+            const uint32_t b = r * kBlks;
+            AscendC::Add(ubRed32[b], ubRed32[b], ubRed32[b + 64u], 64u);
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::WholeReduceSum(ubOut, ubRed32, 64, static_cast<int32_t>(N),
+                                1, 1, static_cast<int32_t>(kBlks / 8u));
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Muls(ubOut, ubOut, a_scale, 64u);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        AscendC::DataCopyPad(gC[0], ubOut,
+                             AscendC::DataCopyExtParams{1u, N * static_cast<uint32_t>(sizeof(float)), 0u, 0u, 0u});
+        AscendC::PipeBarrier<PIPE_ALL>();
+        return;
+    }
     if ((K % 512u == 0) && K > 4096u) {
         gemv_q8_tiled_chunked<8, 4096>(gA, gQs, gSc, gC, M, N, K, ldc);
         return;

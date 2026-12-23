@@ -383,8 +383,8 @@ __aicore__ inline void gemv_iq_id_impl(const asckit_iq_id_params_t* id_p) {
         a_loaded = true;
     }
 
-    int32_t eids_cache[64];
-    const bool has_eids_cache = (total_jobs <= 64u);
+    int32_t eids_cache[256];
+    const bool has_eids_cache = (total_jobs <= 256u);
     if (has_eids_cache) {
         for (uint32_t j = 0u; j < total_jobs; ++j) {
             eids_cache[j] = gIds.GetValue(j);

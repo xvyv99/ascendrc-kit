@@ -143,7 +143,8 @@ ASCKIT_API asckit_status_t asckit_quant_gemv_q4_i4nz(asckit_ctx_t      ctx,
                                                      float*            C_f32) {
     if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
     ctx->clear_error();
-    if (!dims_fit_u32(M, N, K) || M != 1 || (N % 128) != 0 || (K % 1024) != 0 || K > 8192 ||
+    if (!dims_fit_u32(M, N, K) || M <= 0 || M > 16 || (N % 128) != 0 || (K % 1024) != 0 ||
+        (M > 1 && K > 4096) || K > 8192 ||
         A_f32 == nullptr || B_qs_i4nz == nullptr || B_scales_nz == nullptr || C_f32 == nullptr) {
         return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_quant_gemv_q4_i4nz: invalid argument");
     }
@@ -457,7 +458,7 @@ ASCKIT_API asckit_status_t asckit_quant_gemm_q8_planar_ldc(asckit_ctx_t      ctx
     if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
     ctx->clear_error();
     if (!dims_fit_u32(M, N, K) || !asckit::ops::fits_u32(ldc) || ldc < N ||
-        M <= 0 || M > 16 || (K % 512) != 0 || K <= 4096 ||
+        M <= 0 || M > 16 || (K % 512) != 0 || K > 8192 ||
         A_f32 == nullptr || B_qs_i8 == nullptr || B_scales_f16 == nullptr || C_f32 == nullptr) {
         return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_quant_gemm_q8_planar_ldc: invalid argument");
     }

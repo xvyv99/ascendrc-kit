@@ -153,6 +153,40 @@ ASCKIT_API asckit_status_t asckit_core_scale_unary_f32(asckit_ctx_t      ctx,
     return launch_bundle(ctx, "activation", "asckit_k_unary_f32", &p, sizeof(p));
 }
 
+ASCKIT_API asckit_status_t asckit_core_unary_mul_add_f32(asckit_ctx_t      ctx,
+                                                         asckit_unary_op_t op,
+                                                         int64_t           rows,
+                                                         int64_t           cols,
+                                                         const float*      gate,
+                                                         int               gate_bcast,
+                                                         const float*      bias,
+                                                         const float*      mul_x,
+                                                         int               mul_bcast,
+                                                         const float*      res,
+                                                         float*            dst) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (gate == nullptr || dst == nullptr || rows < 0 || cols < 0 ||
+        rows > static_cast<int64_t>(UINT32_MAX) || cols > static_cast<int64_t>(UINT32_MAX)) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_core_unary_mul_add_f32: invalid argument");
+    }
+    if (rows == 0 || cols == 0) return ASCKIT_OK;
+    if (static_cast<int>(op) < 0 || static_cast<int>(op) > 12) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_core_unary_mul_add_f32: invalid op");
+    }
+    asckit_act_fused_params_t p{};
+    p.gate  = dev_addr(gate);
+    p.bias  = dev_addr(bias);
+    p.mul_x = dev_addr(mul_x);
+    p.res   = dev_addr(res);
+    p.dst   = dev_addr(dst);
+    p.rows  = static_cast<uint32_t>(rows);
+    p.cols  = static_cast<uint32_t>(cols);
+    p.op    = static_cast<uint32_t>(op);
+    p.flags = (gate_bcast ? 1u : 0u) | (mul_bcast ? 2u : 0u);
+    return launch_bundle(ctx, "activation", "asckit_k_unary_mul_add_f32", &p, sizeof(p));
+}
+
 ASCKIT_API asckit_status_t asckit_core_glu(asckit_ctx_t    ctx,
                                            asckit_glu_op_t op,
                                            aclDataType     dtype,

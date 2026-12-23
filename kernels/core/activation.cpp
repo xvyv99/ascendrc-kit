@@ -334,3 +334,153 @@ extern "C" __global__ __aicore__ void asckit_k_glu_f32(asckit_act_params_t p) {
 extern "C" __global__ __aicore__ void asckit_k_glu_f16(asckit_act_params_t p) {
     glu_impl<half>(p);
 }
+
+// Fused: dst[r, c] = unary(gate[r, gate_bcast ? 0 : c] + bias[c]) * mul_x[mul_bcast ? 0 : r, c] + res[r, c]
+// Covers Qwen4 FFN shared_gate (SIGMOID + bcast MUL + ADD), GDN norm_gated (SIGMOID + MUL),
+// and GDN decay gate (bias ADD + SOFTPLUS + bcast MUL) in ONE launch!
+extern "C" __global__ __aicore__ void asckit_k_unary_mul_add_f32(asckit_act_fused_params_t p) {
+    const uint32_t rows = p.rows;
+    const uint32_t cols = p.cols;
+    if (rows == 0u || cols == 0u) return;
+
+    const bool has_bias   = (p.bias  != 0u);
+    const bool has_mul    = (p.mul_x != 0u);
+    const bool has_res    = (p.res   != 0u);
+    const bool gate_bcast = (p.flags & 1u) != 0u;
+    const bool mul_bcast  = (p.flags & 2u) != 0u;
+
+    const uint64_t total = static_cast<uint64_t>(rows) * cols;
+    AscendC::GlobalTensor<float> gG, gB, gM, gR, gD;
+    gG.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.gate)),
+                       gate_bcast ? rows : total);
+    if (has_bias) gB.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.bias)), cols);
+    if (has_mul)  gM.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.mul_x)),
+                                     mul_bcast ? cols : total);
+    if (has_res)  gR.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.res)), total);
+    gD.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.dst)), total);
+
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> bG, bX, bR, bO, bT1, bT2;
+    // 6 * 16 KB = 96 KB << 248 KB
+    pipe.InitBuffer(bG,  kActTileElems * sizeof(float));
+    pipe.InitBuffer(bX,  kActTileElems * sizeof(float));
+    pipe.InitBuffer(bR,  kActTileElems * sizeof(float));
+    pipe.InitBuffer(bO,  kActTileElems * sizeof(float));
+    pipe.InitBuffer(bT1, kActTileElems * sizeof(float));
+    pipe.InitBuffer(bT2, kActTileElems * sizeof(float));
+    auto ubG  = bG.Get<float>();
+    auto ubX  = bX.Get<float>();
+    auto ubR  = bR.Get<float>();
+    auto ubO  = bO.Get<float>();
+    auto ubT1 = bT1.Get<float>();
+    auto ubT2 = bT2.Get<float>();
+
+    // Fast path 1: flat elementwise (no broadcasts): unary(g + bias?) * m? + r?
+    if (!gate_bcast && !has_bias && !mul_bcast) {
+        for (uint64_t off = 0; off < total; off += kActTileElems) {
+            const uint32_t cnt  = (total - off < kActTileElems) ? static_cast<uint32_t>(total - off) : kActTileElems;
+            const uint32_t cpad = asckit::hw::align_up_u32(cnt, 64u);
+            load_slice(ubG, gG, off, cnt);
+            if (has_mul) load_slice(ubX, gM, off, cnt);
+            if (has_res) load_slice(ubR, gR, off, cnt);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+            apply_unary_f32(ubO, ubG, ubT1, ubT2, p.op, cpad);
+            AscendC::PipeBarrier<PIPE_V>();
+            if (has_mul) {
+                AscendC::Mul(ubO, ubO, ubX, cpad);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+            if (has_res) {
+                AscendC::Add(ubO, ubO, ubR, cpad);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+            store_slice(gD, off, ubO, cnt);
+            if (off + kActTileElems < total) {
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+            }
+        }
+        return;
+    }
+
+    // Fast path 2: scalar-per-row gate broadcast (e.g. Qwen4 shared_expert_gate [1, nt] * shexp + moe_out)
+    if (gate_bcast && !has_bias && !mul_bcast) {
+        for (uint32_t r0 = 0u; r0 < rows; r0 += kActTileElems) {
+            const uint32_t rn   = (rows - r0 < kActTileElems) ? (rows - r0) : kActTileElems;
+            const uint32_t rpad = asckit::hw::align_up_u32(rn, 64u);
+            load_slice(ubG, gG, r0, rn);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            apply_unary_f32(ubT1, ubG, ubO, ubT2, p.op, rpad);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            for (uint32_t ri = 0u; ri < rn; ++ri) {
+                const float g_val = ubT1.GetValue(ri);
+                const uint64_t row_off = static_cast<uint64_t>(r0 + ri) * cols;
+                for (uint32_t c0 = 0u; c0 < cols; c0 += kActTileElems) {
+                    const uint32_t cnt  = (cols - c0 < kActTileElems) ? (cols - c0) : kActTileElems;
+                    const uint32_t cpad = asckit::hw::align_up_u32(cnt, 64u);
+                    if (has_mul) load_slice(ubX, gM, row_off + c0, cnt);
+                    if (has_res) load_slice(ubR, gR, row_off + c0, cnt);
+                    AscendC::PipeBarrier<PIPE_ALL>();
+                    if (has_mul) {
+                        AscendC::Muls(ubO, ubX, g_val, cpad);
+                    } else {
+                        AscendC::Duplicate(ubO, g_val, cpad);
+                    }
+                    AscendC::PipeBarrier<PIPE_V>();
+                    if (has_res) {
+                        AscendC::Add(ubO, ubO, ubR, cpad);
+                        AscendC::PipeBarrier<PIPE_V>();
+                    }
+                    AscendC::PipeBarrier<PIPE_ALL>();
+                    store_slice(gD, row_off + c0, ubO, cnt);
+                    AscendC::PipeBarrier<PIPE_ALL>();
+                }
+            }
+        }
+        return;
+    }
+
+    // Fast path 3: bias and/or row-broadcast mul (e.g. GDN gate: softplus(alpha + ssm_dt) * ssm_a)
+    for (uint32_t c0 = 0u; c0 < cols; c0 += kActTileElems) {
+        const uint32_t cnt  = (cols - c0 < kActTileElems) ? (cols - c0) : kActTileElems;
+        const uint32_t cpad = asckit::hw::align_up_u32(cnt, 64u);
+        if (has_bias) load_slice(ubR, gB, c0, cnt);
+        if (has_mul && mul_bcast) load_slice(ubX, gM, c0, cnt);
+        AscendC::PipeBarrier<PIPE_ALL>();
+        for (uint32_t r = 0u; r < rows; ++r) {
+            const uint64_t off = static_cast<uint64_t>(r) * cols + c0;
+            if (!gate_bcast) {
+                load_slice(ubG, gG, off, cnt);
+            } else {
+                const float gv = gG.GetValue(r);
+                AscendC::Duplicate(ubG, gv, cpad);
+            }
+            if (has_mul && !mul_bcast) load_slice(ubX, gM, off, cnt);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            if (has_bias) {
+                AscendC::Add(ubG, ubG, ubR, cpad);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+            apply_unary_f32(ubO, ubG, ubT1, ubT2, p.op, cpad);
+            AscendC::PipeBarrier<PIPE_V>();
+            if (has_mul) {
+                AscendC::Mul(ubO, ubO, ubX, cpad);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+            if (has_res) {
+                load_slice(ubG, gR, off, cnt);
+                AscendC::PipeBarrier<PIPE_ALL>();
+                AscendC::Add(ubO, ubO, ubG, cpad);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+            AscendC::PipeBarrier<PIPE_ALL>();
+            store_slice(gD, off, ubO, cnt);
+            AscendC::PipeBarrier<PIPE_ALL>();
+        }
+    }
+}

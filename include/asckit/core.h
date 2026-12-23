@@ -223,6 +223,18 @@ ASCKIT_API asckit_status_t asckit_core_scale_unary_f32(asckit_ctx_t      ctx,
                                                        int64_t           n,
                                                        float             pre_scale);
 
+ASCKIT_API asckit_status_t asckit_core_unary_mul_add_f32(asckit_ctx_t      ctx,
+                                                         asckit_unary_op_t op,
+                                                         int64_t           rows,
+                                                         int64_t           cols,
+                                                         const float*      gate,
+                                                         int               gate_bcast,
+                                                         const float*      bias,
+                                                         const float*      mul_x,
+                                                         int               mul_bcast,
+                                                         const float*      res,
+                                                         float*            dst);
+
 ASCKIT_API asckit_status_t asckit_core_glu(asckit_ctx_t    ctx,
                                            asckit_glu_op_t op,
                                            aclDataType     dtype,

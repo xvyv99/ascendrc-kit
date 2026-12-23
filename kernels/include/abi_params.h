@@ -482,7 +482,20 @@ ASCKIT_CHECK_ABI(asckit_ssm_conv_params_t);
 ASCKIT_CHECK_ABI(asckit_gdn_params_t);
 ASCKIT_CHECK_ABI(asckit_gdn_replay_params_t);
 ASCKIT_CHECK_ABI(asckit_ewise_params_t);
+typedef struct asckit_act_fused_params {
+    uint64_t gate;      // [rows, gate_bcast ? 1 : cols] f32
+    uint64_t bias;      // optional [cols] f32 (broadcast across rows)
+    uint64_t mul_x;     // optional [mul_bcast ? 1 : rows, cols] f32
+    uint64_t res;       // optional [rows, cols] f32
+    uint64_t dst;       // [rows, cols] f32
+    uint32_t rows;
+    uint32_t cols;
+    uint32_t op;        // asckit_unary_op_t
+    uint32_t flags;     // bit0: gate_bcast, bit1: mul_bcast
+} asckit_act_fused_params_t;
+
 ASCKIT_CHECK_ABI(asckit_act_params_t);
+ASCKIT_CHECK_ABI(asckit_act_fused_params_t);
 ASCKIT_CHECK_ABI(asckit_norm_params_t);
 ASCKIT_CHECK_ABI(asckit_rope_params_t);
 ASCKIT_CHECK_ABI(asckit_rms_rope_params_t);
