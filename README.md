@@ -4,7 +4,7 @@
 
 [![License](https://img.shields.io/github/license/xvyv99/ascendrc-kit?style=flat-square)](LICENSE)
 
-**AscendRC Kit** is a lightweight Ascend C operator library for Ascend 310B devices in RC mode. It primarily provides matrix multiplication, quantized compute, and type conversion operators for the `ggml-ascendrc` backend in [`llama.cpp-ascendrc`](https://github.com/xvyv99/llama.cpp-ascendrc).
+**AscendRC Kit** is a lightweight Ascend C operator library for Ascend 310B devices in RC mode. It primarily provides an out-of-tree `ggml-ascendrc` backend plugin (`backends/ggml-ascendrc/`) for upstream [`llama.cpp`](https://github.com/ggml-org/llama.cpp).
 
 > [!WARNING]
 > AscendRC Kit is still experimental. Its API, operator behavior, and build process may change without backward compatibility.
@@ -17,7 +17,7 @@
 
 [`llama.cpp`](https://github.com/ggml-org/llama.cpp) already provides a `ggml-cann` backend, but it does not support Ascend 310B out of the box. Earlier CANN releases (e.g., 8.5.0) supported very few operators on 310B. With CANN 9.2.5, additional `aclnn` operators have been added, making 310B support in `ggml-cann` feasible (see [llama.cpp#35426](https://github.com/ggml-org/llama.cpp/pull/35426)), though it mostly just gets models running with modest performance.
 
-That is why we created AscendRC Kit: it uses hand-written Ascend C kernels to push hardware performance on Ascend 310B1, and is invoked by the custom backend [`llama.cpp-ascendrc`](https://github.com/xvyv99/llama.cpp-ascendrc) (`ggml-ascendrc`).
+That is why we created AscendRC Kit: it uses hand-written Ascend C kernels to push hardware performance on Ascend 310B1, and plugs into upstream [`llama.cpp`](https://github.com/ggml-org/llama.cpp) via the out-of-tree `backends/ggml-ascendrc/` backend.
 
 ## Directory Structure
 
@@ -27,6 +27,7 @@ That is why we created AscendRC Kit: it uses hand-written Ascend C kernels to pu
 | Layer 1 (Core ops) | `kernels/core/`, `src/core/` | GEMM/GEMV, cast/copy, elementwise, activation, norm, softmax, indexing |
 | Layer 2 (Domain ops) | `kernels/quant/`, `kernels/llm/`, `src/quant/`, `src/llm/` | Quantized GEMV/GEMM (`Q4`/`Q8`/`IQ`, etc.), RoPE, Flash Attention, SSM conv, GDN, MoE helpers |
 | Optional adapter | `kernels/adapters/ggml/`, `src/adapters/ggml/` | `ggml` block-format adapter (can be disabled with `ASCKIT_ENABLE_GGML_ADAPTER=OFF`) |
+| Backend plugin | `backends/ggml-ascendrc/` | Out-of-tree `ggml-ascendrc` dynamic backend plugin for [`llama.cpp`](https://github.com/ggml-org/llama.cpp) (enabled with `ASCKIT_BUILD_LLAMA_BACKEND=ON`) |
 
 ## Compatibility
 
@@ -80,6 +81,7 @@ Common CMake options:
 | `ASCKIT_BUILD_STATIC` | `ON` | Build static library `libasckit.a` |
 | `ASCKIT_DEFAULT_SHARED` | `ON` | Alias `asckit::asckit` to the shared library |
 | `ASCKIT_ENABLE_GGML_ADAPTER` | `ON` | Build the optional `ggml` adapter layer |
+| `ASCKIT_BUILD_LLAMA_BACKEND` | `OFF` | Build the out-of-tree `llama.cpp` plugin `libggml-ascendrc.so` (requires `-DLLAMA_CPP_DIR`) |
 | `ASCKIT_HOTLOAD_KERNELS` | `OFF` | Allow overriding `.o` kernels at runtime via `ASCKIT_KERNEL_DIR` |
 | `ASCKIT_ENABLE_TESTS` | `OFF` | Build unit tests and shared-library smoke test (requires GTest) |
 | `ASCKIT_ENABLE_BENCH` | `OFF` | Build micro-benchmarks |
@@ -99,7 +101,50 @@ Installing to the default `/usr/local` prefix requires appropriate permissions (
 - `<prefix>/lib/cmake/asckit/asckitConfigVersion.cmake`
 - `<prefix>/lib/cmake/asckit/asckitTargets*.cmake`
 
-When building [`llama.cpp-ascendrc`](https://github.com/xvyv99/llama.cpp-ascendrc), pass `-Dasckit_DIR=<prefix>/lib/cmake/asckit`.
+When `-DASCKIT_BUILD_LLAMA_BACKEND=ON` is set, `<prefix>/lib/libggml-ascendrc.so` is also installed.
+
+## Using with Upstream `llama.cpp`
+
+> [!NOTE]
+> The out-of-tree plugin includes internal `llama.cpp` headers (`ggml-backend-impl.h`, `ggml-impl.h`, `ggml-quants.h`) and links `libggml-base.so`. Currently verified against `llama.cpp` commit `15dd768f9` (`GGML_BACKEND_API_VERSION = 3`).
+
+### 1. Build upstream `llama.cpp`
+
+```bash
+git clone https://github.com/ggml-org/llama.cpp.git
+cmake -S llama.cpp -B llama.cpp/build \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_SHARED_LIBS=ON
+cmake --build llama.cpp/build --target llama-bench llama-cli llama-server -j"$(nproc)"
+```
+
+### 2. Build the `libggml-ascendrc.so` plugin
+
+```bash
+cmake -S . -B build \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX="$PWD/install" \
+  -DASCKIT_BUILD_LLAMA_BACKEND=ON \
+  -DLLAMA_CPP_DIR=/path/to/llama.cpp
+cmake --build build -j"$(nproc)"
+cmake --install build
+```
+
+If the `llama.cpp` build directory is not `<LLAMA_CPP_DIR>/build`, pass `-DLLAMA_CPP_BUILD_DIR=/path/to/llama.cpp/build`.
+
+### 3. Run
+
+Load the plugin via `GGML_BACKEND_PATH` with no modifications to upstream `llama.cpp`:
+
+```bash
+export GGML_BACKEND_PATH="$PWD/install/lib/libggml-ascendrc.so"
+
+# Benchmark
+/path/to/llama.cpp/build/bin/llama-bench -m /path/to/model.gguf -ngl 99 -p 128,512 -n 64 -t 3
+
+# Interactive CLI
+/path/to/llama.cpp/build/bin/llama-cli -m /path/to/model.gguf -ngl 99 -t 3
+```
 
 ## Tests
 
@@ -120,7 +165,7 @@ ctest --test-dir build --output-on-failure
 
 ## Benchmark
 
-Measured with `llama-bench` from [`llama.cpp-ascendrc`](https://github.com/xvyv99/llama.cpp-ascendrc) (Orange Pi AI Pro 20T, Ascend 310B1, CANN 9.2.5, `-ngl 99`):
+Measured with `llama-bench` using the `ggml-ascendrc` backend (Orange Pi AI Pro 20T, Ascend 310B1, CANN 9.2.5, `-ngl 99`):
 
 | Model | `pp128` | `pp512` | `tg` | Notes |
 |---|---:|---:|---:|---|

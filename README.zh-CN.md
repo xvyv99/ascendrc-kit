@@ -2,7 +2,7 @@
 
 [![License](https://img.shields.io/github/license/xvyv99/ascendrc-kit?style=flat-square)](LICENSE)
 
-**AscendRC Kit** 是一个面向 Ascend 310B RC 形态设备的轻量级 Ascend C 算子库, 主要用于为 [`llama.cpp-ascendrc`](https://github.com/xvyv99/llama.cpp-ascendrc) 中的 `ggml-ascendrc` 后端提供基础矩阵运算, 量化计算与类型转换能力.
+**AscendRC Kit** 是一个面向 Ascend 310B RC 形态设备的轻量级 Ascend C 算子库, 主要用于为上游 [`llama.cpp`](https://github.com/ggml-org/llama.cpp) 提供树外 `ggml-ascendrc` 后端插件 (`backends/ggml-ascendrc/`).
 
 > [!WARNING]
 > AscendRC Kit 目前仍处于实验阶段, API, 算子行为和构建方式可能发生不兼容变更.
@@ -15,7 +15,7 @@
 
 [`llama.cpp`](https://github.com/ggml-org/llama.cpp) 已提供 `ggml-cann` 后端, 但并未直接支持 Ascend 310B. 早期 CANN 版本 (如 8.5.0) 在 310B 上支持的算子寥寥无几; 到 9.2.5 之后新增了一些 `aclnn` 算子, 在 `ggml-cann` 上适配 310B 已经可行 (见 [llama.cpp#35426](https://github.com/ggml-org/llama.cpp/pull/35426)), 但基本只能跑通, 实际性能并不理想.
 
-所以这也是为什么我们推出 AscendRC Kit , 其通过直接手写 Ascend C kernel, 在 Ascend 310B1 上尽可能压榨硬件性能, 且由定制后端 [`llama.cpp-ascendrc`](https://github.com/xvyv99/llama.cpp-ascendrc) (`ggml-ascendrc` 后端) 负责调用.
+所以这也是为什么我们推出 AscendRC Kit , 其通过直接手写 Ascend C kernel, 在 Ascend 310B1 上尽可能压榨硬件性能, 并以树外插件 (`backends/ggml-ascendrc/`) 的形式直接接入上游 [`llama.cpp`](https://github.com/ggml-org/llama.cpp).
 
 ## 目录结构
 
@@ -25,6 +25,7 @@
 | Layer 1 (通用算子) | `kernels/core/`, `src/core/` | GEMM/GEMV, cast/copy, elementwise, activation, norm, softmax, indexing |
 | Layer 2 (领域算子) | `kernels/quant/`, `kernels/llm/`, `src/quant/`, `src/llm/` | 量化 GEMV/GEMM (`Q4`/`Q8`/`IQ` 等), RoPE, Flash Attention, SSM conv, GDN, MoE 辅助算子 |
 | 可选适配层 | `kernels/adapters/ggml/`, `src/adapters/ggml/` | `ggml` 块格式适配 (可通过 `ASCKIT_ENABLE_GGML_ADAPTER=OFF` 关闭) |
+| 后端插件 | `backends/ggml-ascendrc/` | 面向 [`llama.cpp`](https://github.com/ggml-org/llama.cpp) 的树外 `ggml-ascendrc` 动态后端插件 (可通过 `ASCKIT_BUILD_LLAMA_BACKEND=ON` 开启) |
 
 ## 兼容性
 
@@ -78,6 +79,7 @@ cmake --build build -j"$(nproc)"
 | `ASCKIT_BUILD_STATIC` | `ON` | 构建静态库 `libasckit.a` |
 | `ASCKIT_DEFAULT_SHARED` | `ON` | 将 `asckit::asckit` 别名指向动态库 |
 | `ASCKIT_ENABLE_GGML_ADAPTER` | `ON` | 编译可选的 `ggml` 适配层 |
+| `ASCKIT_BUILD_LLAMA_BACKEND` | `OFF` | 编译树外 `llama.cpp` 插件 `libggml-ascendrc.so` (需配合 `-DLLAMA_CPP_DIR`) |
 | `ASCKIT_HOTLOAD_KERNELS` | `OFF` | 允许运行时通过 `ASCKIT_KERNEL_DIR` 覆盖 `.o` |
 | `ASCKIT_ENABLE_TESTS` | `OFF` | 构建单元测试与动态库冒烟测试 (依赖 GTest) |
 | `ASCKIT_ENABLE_BENCH` | `OFF` | 构建微基准测试 |
@@ -97,7 +99,50 @@ cmake --install build
 - `<prefix>/lib/cmake/asckit/asckitConfigVersion.cmake`
 - `<prefix>/lib/cmake/asckit/asckitTargets*.cmake`
 
-配合 [`llama.cpp-ascendrc`](https://github.com/xvyv99/llama.cpp-ascendrc) 构建时, 通过 `-Dasckit_DIR=<prefix>/lib/cmake/asckit` 指定即可.
+若开启 `-DASCKIT_BUILD_LLAMA_BACKEND=ON`, 还会安装 `<prefix>/lib/libggml-ascendrc.so`.
+
+## 接入上游 `llama.cpp`
+
+> [!NOTE]
+> 树外插件依赖 `llama.cpp` 内部头文件 (`ggml-backend-impl.h`, `ggml-impl.h`, `ggml-quants.h`) 与 `libggml-base.so`, 目前已在 `llama.cpp` `15dd768f9` (`GGML_BACKEND_API_VERSION = 3`) 上验证通过.
+
+### 1. 构建上游 `llama.cpp`
+
+```bash
+git clone https://github.com/ggml-org/llama.cpp.git
+cmake -S llama.cpp -B llama.cpp/build \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_SHARED_LIBS=ON
+cmake --build llama.cpp/build --target llama-bench llama-cli llama-server -j"$(nproc)"
+```
+
+### 2. 编译 `libggml-ascendrc.so` 插件
+
+```bash
+cmake -S . -B build \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX="$PWD/install" \
+  -DASCKIT_BUILD_LLAMA_BACKEND=ON \
+  -DLLAMA_CPP_DIR=/path/to/llama.cpp
+cmake --build build -j"$(nproc)"
+cmake --install build
+```
+
+若 `llama.cpp` 的构建目录不是 `<LLAMA_CPP_DIR>/build`, 额外传入 `-DLLAMA_CPP_BUILD_DIR=/path/to/llama.cpp/build`.
+
+### 3. 运行
+
+通过 `GGML_BACKEND_PATH` 加载插件, 无需修改上游 `llama.cpp` 源码:
+
+```bash
+export GGML_BACKEND_PATH="$PWD/install/lib/libggml-ascendrc.so"
+
+# Benchmark
+/path/to/llama.cpp/build/bin/llama-bench -m /path/to/model.gguf -ngl 99 -p 128,512 -n 64 -t 3
+
+# Interactive CLI
+/path/to/llama.cpp/build/bin/llama-cli -m /path/to/model.gguf -ngl 99 -t 3
+```
 
 ## 测试
 
@@ -118,7 +163,7 @@ ctest --test-dir build --output-on-failure
 
 ## Benchmark
 
-通过 [`llama.cpp-ascendrc`](https://github.com/xvyv99/llama.cpp-ascendrc) 的 `llama-bench` 实测 (Orange Pi AI Pro 20T, Ascend 310B1, CANN 9.2.5, `-ngl 99`):
+通过 `llama-bench` 加载 `ggml-ascendrc` 实测 (Orange Pi AI Pro 20T, Ascend 310B1, CANN 9.2.5, `-ngl 99`):
 
 | 模型 | `pp128` | `pp512` | `tg` | 备注 |
 |---|---:|---:|---:|---|
