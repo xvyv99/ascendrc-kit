@@ -2,31 +2,42 @@
 
 [![License](https://img.shields.io/github/license/xvyv99/ascendrc-kit?style=flat-square)](LICENSE)
 
-**AscendRC Kit** 是一个面向 Ascend 310B RC 形态设备的轻量级 AscendC 算子集合, 主要用于为定制版 [`llama.cpp`](https://github.com/xvyv99/llama.cpp) 中的 `ggml-ascendrc` 后端提供基础矩阵运算和类型转换能力.
-
-且本项目面向特定的 `llama.cpp` 推理负载.
+**AscendRC Kit** 是一个面向 Ascend 310B RC 形态设备的轻量级 Ascend C 算子库, 主要用于为 [`llama.cpp-ascendrc`](https://github.com/xvyv99/llama.cpp-ascendrc) 中的 `ggml-ascendrc` 后端提供基础矩阵运算, 量化计算与类型转换能力.
 
 > [!WARNING]
-> AscendRC Kit 目前仍处于实验阶段. API, 算子行为和构建方式可能发生不兼容变更.
+> AscendRC Kit 目前仍处于实验阶段, API, 算子行为和构建方式可能发生不兼容变更.
+> 且目前仅在 **CANN 9.2.5** 与 **Orange Pi AI Pro 20T (Ascend 310B1)** 上测试通过, 未对其他 CANN 版本或其他 Ascend 产品 (如 AI Pro 8T / 310B4) 进行验证, 不做兼容保证.
+
+> [!NOTE]
+> 当前版本直接通过 `bisheng -x cce` 编译 `dav-m300` kernel `.o` 并内嵌到库中, 运行时通过 `rtDevBinaryRegister` / `rtKernelLaunch` 加载执行, 不再需要 `asc_opc` 或 `.run` 自定义算子包.
 
 ## 项目背景
 
-[`llama.cpp`](https://github.com/ggml-org/llama.cpp) 已提供 `ggml-cann` 后端, 但该后端主要依赖 CANN NN 算子和融合算子. 在 Ascend 310B RC 形态设备上, 这些算子的支持范围较为有限, 因此现有后端无法直接运行.
+[`llama.cpp`](https://github.com/ggml-org/llama.cpp) 已提供 `ggml-cann` 后端. 目前 CANN 对 Ascend 310B1 的算子支持比早期完善了不少 (`aclnn` 调用路径已可用, 但能直接用的算子依然有限), `llama.cpp` 上游也尚未合并相关支持 (见 [llama.cpp#35426](https://github.com/ggml-org/llama.cpp/pull/35426)).
 
-AscendRC Kit 通过自定义 Ascend C 算子补充 `llama.cpp` 推理过程中需要的部分基础操作, 并由单独的 `ggml-ascendrc` 后端负责调用.
+AscendRC Kit 直接手写 Ascend C kernel, 在 Ascend 310B1 上尽可能压榨硬件性能, 且由定制后端 [`llama.cpp-ascendrc`](https://github.com/xvyv99/llama.cpp-ascendrc) (`ggml-ascendrc` 后端) 负责调用.
 
-当前实现重点解决矩阵乘法和量化路径中的基础算子问题, 而不是完整替代 `ggml-cann`, 也不是提供一个完整的 LLM NPU 后端.
+## 目录结构
+
+| 层级 | 目录 | 说明 |
+|---|---|---|
+| Layer 0 (运行时) | `src/runtime/` | Context 管理, 内存, 内核注册与加载 (`rtDevBinaryRegister` / `rtKernelLaunch`) |
+| Layer 1 (通用算子) | `kernels/core/`, `src/core/` | GEMM/GEMV, cast/copy, elementwise, activation, norm, softmax, indexing |
+| Layer 2 (领域算子) | `kernels/quant/`, `kernels/llm/`, `src/quant/`, `src/llm/` | 量化 GEMV/GEMM (`Q4`/`Q8`/`IQ` 等), RoPE, Flash Attention, SSM conv, GDN, MoE 辅助算子 |
+| 可选适配层 | `kernels/adapters/ggml/`, `src/adapters/ggml/` | `ggml` 块格式适配 (可通过 `ASCKIT_ENABLE_GGML_ADAPTER=OFF` 关闭) |
 
 ## 兼容性
-- CANN Toolkit: Community Edition 8.5.0
-- 测试设备: Orange Pi AI Pro 20T (Ascend 310B1)
-- 系统: Ubuntu 22.04.5 LTS aarch64
 
-目前没有对其他 CANN 版本或其他 Ascend 产品进行完整验证. Orange Pi AI Pro 8T 和 Atlas 200I DK A2 或许可以在不做更改的情形下运行, 但本项目不做保证. 
+- CANN Toolkit: 9.2.5
+- 测试设备: Orange Pi AI Pro 20T (Ascend 310B1)
+- 系统: Ubuntu 22.04 aarch64
+
+> [!WARNING]
+> 目前没有对其他 CANN 版本或其他 Ascend 产品 (如 AI Pro 8T / 310B4) 进行验证, 不做兼容保证.
 
 ## 前置依赖
 
-构建项目需要 [CANN 社区版 8.5.0](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/850/index/index.html). 如需运行测试, 则请先安装 [GoogleTest](https://github.com/google/googletest)
+构建项目需要 CANN Toolkit 与 Python 3 (用于 `cmake/embed_binary.py` 生成内嵌数组和注册表). 如需运行测试, 则请先安装 [GoogleTest](https://github.com/google/googletest).
 
 配置项目前, 先加载 CANN 环境:
 
@@ -38,16 +49,10 @@ source /path/to/Ascend/cann/set_env.sh
 
 ```bash
 echo "$ASCEND_HOME_PATH"
-command -v asc_opc
+command -v bisheng
 ```
 
-> [!NOTE]
-> 如果发现 `asc_opc` 并没有找到, 那么请在 `PATH` 路径中加上 `/path/to/Ascend/cann/aarch64-linux/bin` 这个路径:
-> ```bash
-> export PATH=/home/HwHiAiUser/Ascend/cann/aarch64-linux/bin:$PATH
-> ```
-
-## 构建
+## 构建与安装
 
 ### 1. 获取源码
 
@@ -58,106 +63,78 @@ cd ascendrc-kit
 
 ### 2. 编译
 
-开始需要对项目进行配置:
 ```bash
 cmake -S . -B build \
-  -DCMAKE_BUILD_TYPE=Release
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX="$PWD/install"
+cmake --build build -j"$(nproc)"
 ```
 
-编译分为两步进行. 先编译算子的 kernel 侧二进制:
-```bash
-cmake --build build --target binary -j"$(nproc)"
-```
+常用 CMake 选项:
 
-然后, 编译 host 侧代码和相关的算子封装层 `asckit`, 并将算子打包成 `.run` 格式的安装包:
-```bash
-cmake --build build --target package asckit -j"$(nproc)" 
-```
-这步完成后, 会在 `build` 文件夹下生成名为 `custom_opp_<target_os>_aarch64.run` 格式的安装包, 具体名称可能会因为编译的 linux 发行版而有所变动.
+| 选项 | 默认值 | 说明 |
+|---|---|---|
+| `ASCKIT_BUILD_SHARED` | `ON` | 构建动态库 `libasckit.so` |
+| `ASCKIT_BUILD_STATIC` | `ON` | 构建静态库 `libasckit.a` |
+| `ASCKIT_DEFAULT_SHARED` | `ON` | 将 `asckit::asckit` 别名指向动态库 |
+| `ASCKIT_ENABLE_GGML_ADAPTER` | `ON` | 编译可选的 `ggml` 适配层 |
+| `ASCKIT_HOTLOAD_KERNELS` | `OFF` | 允许运行时通过 `ASCKIT_KERNEL_DIR` 覆盖 `.o` |
+| `ASCKIT_ENABLE_TESTS` | `OFF` | 构建单元测试与动态库冒烟测试 (依赖 GTest) |
+| `ASCKIT_ENABLE_BENCH` | `OFF` | 构建微基准测试 |
+| `ASCKIT_ENABLE_EXAMPLES` | `OFF` | 构建示例程序 |
 
 ### 3. 安装
 
-AscendRC Kit 包含两部分:
-
-1. CANN 自定义算子包;
-2. 对外提供的 `libasckit.a`, 头文件和 CMake Package 配置.
-
-两部分都需要正确安装.
-
-#### 安装自定义算子
-
-执行对应的安装包:
 ```bash
-bash build/custom_opp_<target_os>_aarch64.run
+cmake --install build
 ```
 
-安装完成后, 自定义算子的头文件和库通常会位于:
+若使用默认的 `/usr/local` 前缀, 则需要相应写入权限 (`sudo`). 安装产物主要包含:
 
-```text
-${ASCEND_HOME_PATH}/opp/vendors/customize
-```
+- `<prefix>/include/asckit/*`
+- `<prefix>/lib/libasckit.so*`, `<prefix>/lib/libasckit.a`
+- `<prefix>/lib/cmake/asckit/asckitConfig.cmake`
+- `<prefix>/lib/cmake/asckit/asckitConfigVersion.cmake`
+- `<prefix>/lib/cmake/asckit/asckitTargets*.cmake`
 
-具体安装位置取决于 CANN 环境和算子安装包配置. 
-
-当 CANN 安装在当前用户目录时, 通常不需要使用 `sudo`. 如果使用系统级 CANN 安装, 则可能需要相应的写入权限. 
-
-更多细节可以参考 Ascend 官方文档 [算子包部署](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/850/opdevg/Ascendcopdevg/atlas_ascendc_10_0069.html)
-
-#### 安装 AscendRC Kit C API
-
-默认安装到 `/usr/local/` 下
-```bash
-sudo cmake --install build \
-  --component asckit 
-```
-
-安装后主要包含:
-- `/usr/local/include/asckit.h`
-- `/usr/local/lib/libasckit.a`
-- `/usr/local/lib/cmake/asckit/asckitConfig.cmake`
-- `/usr/local/lib/cmake/asckit/asckitConfigVersion.cmake`
+配合 [`llama.cpp-ascendrc`](https://github.com/xvyv99/llama.cpp-ascendrc) 构建时, 通过 `-Dasckit_DIR=<prefix>/lib/cmake/asckit` 指定即可.
 
 ## 测试
 
-### 配置测试环境
-
-测试依赖 [GoogleTest](https://github.com/google/googletest):
+配置测试需要 [GoogleTest](https://github.com/google/googletest):
 
 ```bash
 cmake -S . -B build \
   -DCMAKE_BUILD_TYPE=Release \
-  -DENABLE_TESTS=ON
-```
-
-测试可执行文件默认不包含在常规构建目标中, 需要显式构建:
-
-```bash
-cmake --build build \
-  --target kernel_tests asckit_tests \
-  -j"$(nproc)"
-```
-
-### 执行测试
-
-可以利用 `ctest` 一键执行所有测试:
-```bash
+  -DASCKIT_ENABLE_TESTS=ON
+cmake --build build -j"$(nproc)"
 ctest --test-dir build --output-on-failure
 ```
-也可以直接运行测试程序. 具体路径可能随构建目录结构发生变化.
-
-测试分为两类:
 
 | 测试目标 | 说明 |
 |---|---|
-| `kernel_tests` | 直接测试 CANN 自定义算子 |
-| `asckit_tests` | 测试对外 C API 及其运行时管理 |
+| `asckit_tests` | GTest 单元测试 (运行时与算子精度) |
+| `asckit_shared_smoke` | 动态库 `libasckit.so` 冒烟测试 |
 
-## TODO
+## Benchmark
 
-AscendRC Kit 当前优先服务于 `ggml-ascendrc` 后端, 后续可能继续补充:
-- 更稳定的 INT8 到 FP32 输出路径;
-- W8A8 推理所需的量化和反量化算子;
-- 更多 `llama.cpp` 常用 GGML 操作;
+通过 [`llama.cpp-ascendrc`](https://github.com/xvyv99/llama.cpp-ascendrc) 的 `llama-bench` 实测 (Orange Pi AI Pro 20T, Ascend 310B1, CANN 9.2.5, `-ngl 99`):
+
+| 模型 | `pp128` | `pp512` | `tg` | 备注 |
+|---|---:|---:|---:|---|
+| `Qwen3-0.6B Q4_0` (`403 MiB`) | `1193.45` | `1424.14` | `55.08` (`tg64`) | `-r 2` |
+| `Qwen3.5-0.8B Q4_K_M` (`497 MiB`) | `225.87` | `259.15` | `11.33` (`tg64`) | `-r 2` |
+| [`Qwen4-35B-A3B UD-Q2_K_XL`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q2_K_XL) (`25.77 GiB`) | `28.23` | — | `7.37` (`tg16`) | `GGML_ASCENDRC_DENSE_Q4=3 GGML_ASCENDRC_IQ3_COMPACT_MAX=0 -t 3` |
+
+> [!NOTE]
+> `Qwen4-35B-A3B UD-Q2_K_XL` 体积较大, 建议存放在外置固态硬盘或 eMMC 上运行; 直接放在 SD 卡上速度会非常慢.
+
+## 运行时环境变量
+
+| 变量 | 说明 |
+|---|---|
+| `ASCKIT_DISABLE_HYBRID` | 设置后禁用 `adapters/ggml` 中的 CPU NEON + NPU 混合线程池 |
+| `ASCKIT_KERNEL_DIR` | 仅在 `-DASCKIT_HOTLOAD_KERNELS=ON` 时生效, 用于运行时加载指定目录下的 `.o` |
 
 ## License
 
