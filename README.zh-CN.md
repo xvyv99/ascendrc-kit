@@ -13,9 +13,9 @@
 
 ## 项目背景
 
-[`llama.cpp`](https://github.com/ggml-org/llama.cpp) 已提供 `ggml-cann` 后端. 目前 CANN 对 Ascend 310B1 的算子支持比早期完善了不少 (`aclnn` 调用路径已可用, 但能直接用的算子依然有限), `llama.cpp` 上游也尚未合并相关支持 (见 [llama.cpp#35426](https://github.com/ggml-org/llama.cpp/pull/35426)).
+[`llama.cpp`](https://github.com/ggml-org/llama.cpp) 已提供 `ggml-cann` 后端, 但并未直接支持 Ascend 310B. 早期 CANN 版本 (如 8.5.0) 在 310B 上支持的算子寥寥无几; 到 9.2.5 之后新增了一些 `aclnn` 算子, 在 `ggml-cann` 上适配 310B 已经可行 (见 [llama.cpp#35426](https://github.com/ggml-org/llama.cpp/pull/35426)), 但基本只能跑通, 实际性能并不理想.
 
-AscendRC Kit 直接手写 Ascend C kernel, 在 Ascend 310B1 上尽可能压榨硬件性能, 且由定制后端 [`llama.cpp-ascendrc`](https://github.com/xvyv99/llama.cpp-ascendrc) (`ggml-ascendrc` 后端) 负责调用.
+所以这也是为什么我们推出 AscendRC Kit , 其通过直接手写 Ascend C kernel, 在 Ascend 310B1 上尽可能压榨硬件性能, 且由定制后端 [`llama.cpp-ascendrc`](https://github.com/xvyv99/llama.cpp-ascendrc) (`ggml-ascendrc` 后端) 负责调用.
 
 ## 目录结构
 
