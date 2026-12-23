@@ -152,6 +152,7 @@ ctest --test-dir build --output-on-failure
 |---|---|
 | `asckit_tests` | GTest unit tests (runtime and operator accuracy) |
 | `asckit_shared_smoke` | Shared library `libasckit.so` smoke test |
+| `ggml_ascendrc_smoke` | `libggml-ascendrc.so` `dlopen` and symbol export check (requires `ASCKIT_BUILD_LLAMA_BACKEND=ON`) |
 
 ## Benchmark
 

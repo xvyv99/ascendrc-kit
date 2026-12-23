@@ -44,6 +44,7 @@ cmake --install /path/to/ascendrc-kit/build
 Load the plugin via `GGML_BACKEND_PATH` without modifying upstream `llama.cpp`:
 
 ```bash
+source /path/to/Ascend/cann/set_env.sh
 export GGML_BACKEND_PATH=/path/to/ascendrc-kit/install/lib/libggml-ascendrc.so
 
 # Benchmark

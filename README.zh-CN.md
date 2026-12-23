@@ -150,6 +150,7 @@ ctest --test-dir build --output-on-failure
 |---|---|
 | `asckit_tests` | GTest 单元测试 (运行时与算子精度) |
 | `asckit_shared_smoke` | 动态库 `libasckit.so` 冒烟测试 |
+| `ggml_ascendrc_smoke` | `libggml-ascendrc.so` `dlopen` 与导出符号检查 (需开启 `ASCKIT_BUILD_LLAMA_BACKEND=ON`) |
 
 ## Benchmark
 
