@@ -4,7 +4,7 @@
 
 [![License](https://img.shields.io/github/license/xvyv99/ascendrc-kit?style=flat-square)](LICENSE)
 
-**AscendRC Kit** is a lightweight Ascend C operator library for Ascend 310B devices in RC mode. It primarily provides an out-of-tree `ggml-ascendrc` backend plugin (`backends/ggml-ascendrc/`) for upstream [`llama.cpp`](https://github.com/ggml-org/llama.cpp).
+**AscendRC Kit** is a lightweight Ascend C operator library for Ascend 310B devices in RC mode, bundled with an out-of-tree `ggml-ascendrc` backend plugin for [`llama.cpp`](https://github.com/ggml-org/llama.cpp).
 
 > [!WARNING]
 > AscendRC Kit is still experimental. Its API, operator behavior, and build process may change without backward compatibility.
@@ -17,7 +17,24 @@
 
 [`llama.cpp`](https://github.com/ggml-org/llama.cpp) already provides a `ggml-cann` backend, but it does not support Ascend 310B out of the box. Earlier CANN releases (e.g., 8.5.0) supported very few operators on 310B. With CANN 9.2.5, additional `aclnn` operators have been added, making 310B support in `ggml-cann` feasible (see [llama.cpp#35426](https://github.com/ggml-org/llama.cpp/pull/35426)), though it mostly just gets models running with modest performance.
 
-That is why we created AscendRC Kit: it uses hand-written Ascend C kernels to push hardware performance on Ascend 310B1, and plugs into upstream [`llama.cpp`](https://github.com/ggml-org/llama.cpp) via the out-of-tree `backends/ggml-ascendrc/` backend.
+That is why we created AscendRC Kit: it uses hand-written Ascend C kernels to push hardware performance on Ascend 310B1, and plugs directly into upstream [`llama.cpp`](https://github.com/ggml-org/llama.cpp).
+
+<details>
+<summary><code>ggml-cann</code> vs <code>AscendRC</code> reference (<code>llama-bench</code>, <code>-r 1</code>, <code>qwen3-0.6b-fp16.gguf</code>)</summary>
+
+| model | size | params | backend | ngl | dev | test | t/s |
+| :--- | ---: | ---: | :--- | ---: | :--- | ---: | ---: |
+| qwen3 0.6B F16 | 1.40 GiB | 751.63 M | CANN | 0 | none | pp128 | 20.43 +/- 0.00 |
+| qwen3 0.6B F16 | 1.40 GiB | 751.63 M | CANN | 0 | none | pp512 | 22.74 +/- 0.00 |
+| qwen3 0.6B F16 | 1.40 GiB | 751.63 M | CANN | 0 | none | tg64 | 5.44 +/- 0.00 |
+| qwen3 0.6B F16 | 1.40 GiB | 751.63 M | CANN | 99 | CANN0 | pp128 | 134.69 +/- 0.00 |
+| qwen3 0.6B F16 | 1.40 GiB | 751.63 M | CANN | 99 | CANN0 | pp512 | 78.60 +/- 0.00 |
+| qwen3 0.6B F16 | 1.40 GiB | 751.63 M | CANN | 99 | CANN0 | tg64 | 9.97 +/- 0.00 |
+| qwen3 0.6B F16 | 1.40 GiB | 751.63 M | AscendRC | 99 | — | pp128 | 1186.11 +/- 0.00 |
+| qwen3 0.6B F16 | 1.40 GiB | 751.63 M | AscendRC | 99 | — | pp512 | 1400.34 +/- 0.00 |
+| qwen3 0.6B F16 | 1.40 GiB | 751.63 M | AscendRC | 99 | — | tg64 | 20.46 +/- 0.00 |
+
+</details>
 
 ## Directory Structure
 
@@ -34,9 +51,6 @@ That is why we created AscendRC Kit: it uses hand-written Ascend C kernels to pu
 - CANN Toolkit: 9.2.5
 - Tested device: Orange Pi AI Pro 20T (Ascend 310B1)
 - Operating system: Ubuntu 22.04 aarch64
-
-> [!WARNING]
-> Other CANN versions and Ascend products (such as AI Pro 8T / 310B4) have not been validated and are not guaranteed to work.
 
 ## Prerequisites
 
@@ -73,7 +87,8 @@ cmake -S . -B build \
 cmake --build build -j"$(nproc)"
 ```
 
-Common CMake options:
+<details>
+<summary>Common CMake options</summary>
 
 | Option | Default | Description |
 |---|---|---|
@@ -87,13 +102,18 @@ Common CMake options:
 | `ASCKIT_ENABLE_BENCH` | `OFF` | Build micro-benchmarks |
 | `ASCKIT_ENABLE_EXAMPLES` | `OFF` | Build examples |
 
+</details>
+
 ### 3. Install
 
 ```bash
 cmake --install build
 ```
 
-Installing to the default `/usr/local` prefix requires appropriate permissions (`sudo`). Installed artifacts include:
+Installing to the default `/usr/local` prefix requires appropriate permissions (`sudo`).
+
+<details>
+<summary>Installed artifacts</summary>
 
 - `<prefix>/include/asckit/*`
 - `<prefix>/lib/libasckit.so*`, `<prefix>/lib/libasckit.a`
@@ -103,48 +123,18 @@ Installing to the default `/usr/local` prefix requires appropriate permissions (
 
 When `-DASCKIT_BUILD_LLAMA_BACKEND=ON` is set, `<prefix>/lib/libggml-ascendrc.so` is also installed.
 
+</details>
+
 ## Using with Upstream `llama.cpp`
 
-> [!NOTE]
-> The out-of-tree plugin includes internal `llama.cpp` headers (`ggml-backend-impl.h`, `ggml-impl.h`, `ggml-quants.h`) and links `libggml-base.so`. Currently verified against `llama.cpp` commit `15dd768f9` (`GGML_BACKEND_API_VERSION = 3`).
-
-### 1. Build upstream `llama.cpp`
-
-```bash
-git clone https://github.com/ggml-org/llama.cpp.git
-cmake -S llama.cpp -B llama.cpp/build \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DBUILD_SHARED_LIBS=ON
-cmake --build llama.cpp/build --target llama-bench llama-cli llama-server -j"$(nproc)"
-```
-
-### 2. Build the `libggml-ascendrc.so` plugin
-
-```bash
-cmake -S . -B build \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_INSTALL_PREFIX="$PWD/install" \
-  -DASCKIT_BUILD_LLAMA_BACKEND=ON \
-  -DLLAMA_CPP_DIR=/path/to/llama.cpp
-cmake --build build -j"$(nproc)"
-cmake --install build
-```
-
-If the `llama.cpp` build directory is not `<LLAMA_CPP_DIR>/build`, pass `-DLLAMA_CPP_BUILD_DIR=/path/to/llama.cpp/build`.
-
-### 3. Run
-
-Load the plugin via `GGML_BACKEND_PATH` with no modifications to upstream `llama.cpp`:
+After building upstream `llama.cpp` (`-DBUILD_SHARED_LIBS=ON`), enable `-DASCKIT_BUILD_LLAMA_BACKEND=ON -DLLAMA_CPP_DIR=/path/to/llama.cpp` to build `libggml-ascendrc.so`, then load it at runtime via `GGML_BACKEND_PATH`:
 
 ```bash
 export GGML_BACKEND_PATH="$PWD/install/lib/libggml-ascendrc.so"
-
-# Benchmark
 /path/to/llama.cpp/build/bin/llama-bench -m /path/to/model.gguf -ngl 99 -p 128,512 -n 64 -t 3
-
-# Interactive CLI
-/path/to/llama.cpp/build/bin/llama-cli -m /path/to/model.gguf -ngl 99 -t 3
 ```
+
+See [backends/ggml-ascendrc/README.md](backends/ggml-ascendrc/README.md) for full build options, tested upstream commit, and `GGML_ASCENDRC_*` environment variables.
 
 ## Tests
 
