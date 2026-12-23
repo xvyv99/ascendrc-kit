@@ -625,14 +625,14 @@ ASCKIT_API asckit_status_t asckit_llm_batched_dot_m_f32(asckit_ctx_t ctx,
         K <= 0 || K > 64 || M <= 0 || (K == 4 ? (M > 4096) : (M > 64)) || !fits_u32(batch) || batch <= 0) {
         return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_llm_batched_dot_m_f32: invalid argument");
     }
-    asckit_moe_wsum_params_t p{};
-    p.experts  = dev_addr(x);
-    p.weights  = dev_addr(w);
-    p.dst      = dev_addr(dst);
-    p.E        = static_cast<uint32_t>(K);
-    p.n_exp    = static_cast<uint32_t>(M);
-    p.nt       = static_cast<uint32_t>(batch);
-    p.reserved = is_f16 ? 1u : 0u;
+    asckit_batched_dot_params_t p{};
+    p.x      = dev_addr(x);
+    p.w      = dev_addr(w);
+    p.dst    = dev_addr(dst);
+    p.K      = static_cast<uint32_t>(K);
+    p.M      = static_cast<uint32_t>(M);
+    p.batch  = static_cast<uint32_t>(batch);
+    p.is_f16 = is_f16 ? 1u : 0u;
     return launch_bundle(ctx, "qwen4_ops", "asckit_k_batched_dot_m_f32", &p, sizeof(p));
 }
 

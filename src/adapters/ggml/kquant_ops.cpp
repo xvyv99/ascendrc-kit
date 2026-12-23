@@ -38,12 +38,10 @@ inline float h2f(aclFloat16 h) {
     return static_cast<float>(x);
 }
 
-// Persistent 2-worker (+ caller = 3 threads total!) thread pool pinned to cores 1 & 2,
-// leaving core 3 completely free for NPU driver/OS interrupts (+28% BW on Ascend 310B1 RC!).
+// Persistent worker pool (+ caller thread = up to 3 threads on 4-core Ascend 310B1 RC),
+// pinned to cores 1..n_workers_ so the last core stays free for NPU driver/OS interrupts (+28% BW).
 class HybridPool {
 public:
-    static constexpr int kWorkers = 2;
-
     static HybridPool& instance() {
         static HybridPool p;
         return p;
@@ -61,7 +59,13 @@ public:
         return (v >= 0.0 && v <= 1.0) ? v : def;
     }
 
+    int num_threads() const { return n_workers_ + 1; }
+
     void run(const std::function<void(int)>& fn) {
+        if (n_workers_ == 0) {
+            fn(0);
+            return;
+        }
         fn_ = &fn;
         done_.store(0, std::memory_order_relaxed);
         gen_.fetch_add(1, std::memory_order_seq_cst);
@@ -70,14 +74,15 @@ public:
             cv_.notify_all();
         }
         fn(0);
-        while (done_.load(std::memory_order_acquire) < kWorkers) {
+        while (done_.load(std::memory_order_acquire) < n_workers_) {
             asm volatile("yield");
         }
         fn_ = nullptr;
     }
 
 private:
-    std::thread th_[kWorkers];
+    int n_workers_ = 0;
+    std::vector<std::thread> th_;
     std::atomic<int> gen_{0};
     std::atomic<int> done_{0};
     std::atomic<int> sleeping_{0};
@@ -87,7 +92,12 @@ private:
     const std::function<void(int)>* fn_ = nullptr;
 
     HybridPool() {
-        for (int w = 0; w < kWorkers; ++w) {
+        const unsigned int hw = std::thread::hardware_concurrency();
+        // Reserve 1 core for NPU driver/OS IRQs; cap at 2 workers (3 total threads).
+        const int target_workers = (hw > 2u) ? static_cast<int>(hw - 2u) : 0;
+        n_workers_ = (target_workers > 2) ? 2 : target_workers;
+        th_.resize(static_cast<size_t>(n_workers_));
+        for (int w = 0; w < n_workers_; ++w) {
             th_[w] = std::thread([this, w]() {
                 cpu_set_t set;
                 CPU_ZERO(&set);
@@ -128,7 +138,7 @@ private:
             std::lock_guard<std::mutex> lk(mu_);
             cv_.notify_all();
         }
-        for (int w = 0; w < kWorkers; ++w) {
+        for (int w = 0; w < n_workers_; ++w) {
             if (th_[w].joinable()) th_[w].join();
         }
     }
@@ -347,10 +357,11 @@ void run_hybrid_cpu_rows(asckit_kquant_kind_t kind, int64_t start, int64_t end, 
     const int8_t*  pXq   = xq.data();
     const float*   pXs   = xs.data();
     const int32_t* pXsum = xsum.data();
-    const int64_t  tot   = end - start;
+    const int64_t  tot       = end - start;
+    const int64_t  n_threads = HybridPool::instance().num_threads();
     HybridPool::instance().run([=](int tid) {
-        const int64_t a = start + (tot * tid) / 3;
-        const int64_t b = start + (tot * (tid + 1)) / 3;
+        const int64_t a = start + (tot * tid) / n_threads;
+        const int64_t b = start + (tot * (tid + 1)) / n_threads;
         if (b <= a) return;
         if (kind == ASCKIT_KQUANT_Q6_K) {
             neon_q6k_planar_rows(a, b, K, pXq, pXs, qs, qh, sc, d, C_f32);

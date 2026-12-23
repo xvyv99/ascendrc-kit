@@ -115,13 +115,6 @@ asckit_add_kernel(
 )
 
 asckit_add_kernel(
-    NAME vec_chain
-    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/core/vec_chain.cpp"
-    ENTRIES
-        asckit_k_vec_chain_f32
-)
-
-asckit_add_kernel(
     NAME norm
     SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/core/norm.cpp"
     ENTRIES

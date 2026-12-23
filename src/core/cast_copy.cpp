@@ -111,8 +111,10 @@ ASCKIT_API asckit_status_t asckit_core_cont_4d(asckit_ctx_t           ctx,
         src->ndim < 1 || src->ndim > ASCKIT_MAX_DIMS) {
         return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_core_cont_4d: invalid argument");
     }
-    if (src->dtype != dst_dtype || (src->dtype != ACL_FLOAT && src->dtype != ACL_FLOAT16)) {
-        return ctx->fail(ASCKIT_ERR_UNSUPPORTED, "asckit_core_cont_4d: only matching ACL_FLOAT/ACL_FLOAT16 supported");
+    if (src->dtype != dst_dtype ||
+        (src->dtype != ACL_FLOAT && src->dtype != ACL_FLOAT16 && src->dtype != ACL_INT32)) {
+        return ctx->fail(ASCKIT_ERR_UNSUPPORTED,
+                         "asckit_core_cont_4d: only matching ACL_FLOAT/ACL_INT32/ACL_FLOAT16 supported");
     }
 
     const size_t esz = asckit_dtype_size(src->dtype);
@@ -137,7 +139,7 @@ ASCKIT_API asckit_status_t asckit_core_cont_4d(asckit_ctx_t           ctx,
     p.nb2 = static_cast<uint64_t>(nb[2]);
     p.nb3 = static_cast<uint64_t>(nb[3]);
 
-    const char* entry = (src->dtype == ACL_FLOAT) ? "asckit_k_cont_4d_f32" : "asckit_k_cont_4d_f16";
+    const char* entry = (src->dtype == ACL_FLOAT16) ? "asckit_k_cont_4d_f16" : "asckit_k_cont_4d_f32";
     return launch_bundle(ctx, "indexing", entry, &p, sizeof(p));
 }
 

@@ -25,10 +25,6 @@ struct asckit_ctx {
     uint32_t                       rope_lut_hd          = 0;
     float                          rope_lut_base        = 0.0f;
 
-    // Lazily allocated SVM ring for vector-chain descriptor batches (64 * 32 * 56 B = 112 KB).
-    uint8_t*                       vec_desc_ring        = nullptr;
-    uint32_t                       vec_desc_slot        = 0;
-
     void clear_error() {
         last_error.clear();
         last_acl_error = 0;

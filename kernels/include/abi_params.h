@@ -504,32 +504,19 @@ typedef struct asckit_act_fused_params {
     uint32_t flags;     // bit0: gate_bcast, bit1: mul_bcast
 } asckit_act_fused_params_t;
 
-#define ASCKIT_VEC_CHAIN_MAX_OPS 32
-
-typedef struct asckit_vec_desc {
-    uint64_t src0;
-    uint64_t src1;
-    uint64_t dst;
-    uint32_t op;       // ASCKIT_VEC_*
-    uint32_t subop;    // unary/glu op, or b_mode for ewise (0=same, 1=row, 2=scalar)
-    uint32_t rows;
-    uint32_t cols;
-    float    alpha;    // scale / lo / fill / eps
-    float    beta;     // bias / hi
-    uint32_t flags;    // bit0: has_w for rms_norm
-    uint32_t reserved;
-} asckit_vec_desc_t;
-
-typedef struct asckit_vec_chain_params {
-    uint64_t descs;
-    uint32_t count;
-    uint32_t reserved;
-} asckit_vec_chain_params_t;
+typedef struct asckit_batched_dot_params {
+    uint64_t x;       // [K, M, batch] float32
+    uint64_t w;       // [K, 1, batch] float16 (is_f16=1) or float32 (is_f16=0)
+    uint64_t dst;     // [1, M, batch] float32
+    uint32_t K;
+    uint32_t M;
+    uint32_t batch;
+    uint32_t is_f16;
+} asckit_batched_dot_params_t;
 
 ASCKIT_CHECK_ABI(asckit_act_params_t);
 ASCKIT_CHECK_ABI(asckit_act_fused_params_t);
-ASCKIT_CHECK_ABI(asckit_vec_desc_t);
-ASCKIT_CHECK_ABI(asckit_vec_chain_params_t);
+ASCKIT_CHECK_ABI(asckit_batched_dot_params_t);
 ASCKIT_CHECK_ABI(asckit_norm_params_t);
 ASCKIT_CHECK_ABI(asckit_rope_params_t);
 ASCKIT_CHECK_ABI(asckit_rms_rope_params_t);

@@ -737,24 +737,19 @@ extern "C" __global__ __aicore__ void asckit_k_moe_weighted_sum_f32(asckit_moe_w
 // ---------------------------------------------------------------------------
 // 8. Batched N=1 dot-product across M tokens (replaces thousands of GEMV launches
 //    on Qwen4 PLE depthwise conv: [K, 1, batch] x [K, M, batch] -> [1, M, batch]).
-//    Reuses asckit_moe_wsum_params_t:
-//      experts  = src1 [K, M, batch] f32
-//      weights  = src0 [K, 1, batch] f16 (reserved=1) or f32 (reserved=0)
-//      dst      = dst  [1, M, batch] f32
-//      E = K, n_exp = M, nt = batch, reserved = is_f16
 // ---------------------------------------------------------------------------
-extern "C" __global__ __aicore__ void asckit_k_batched_dot_m_f32(asckit_moe_wsum_params_t p) {
-    const uint32_t K = p.E, M = p.n_exp, B = p.nt;
-    const bool is_f16 = (p.reserved != 0u);
+extern "C" __global__ __aicore__ void asckit_k_batched_dot_m_f32(asckit_batched_dot_params_t p) {
+    const uint32_t K = p.K, M = p.M, B = p.batch;
+    const bool is_f16 = (p.is_f16 != 0u);
     if (K == 0u || K > 64u || M == 0u || (K == 4u ? (M > 4096u) : (M > 64u)) || B == 0u) return;
 
     constexpr uint32_t kBC = 256u;
     AscendC::GlobalTensor<float> gX, gD, gWf;
     AscendC::GlobalTensor<half>  gWh;
-    gX.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.experts)), static_cast<uint64_t>(B) * M * K);
-    gD.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.dst)),     static_cast<uint64_t>(B) * M);
-    if (is_f16) gWh.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(static_cast<uintptr_t>(p.weights)), static_cast<uint64_t>(B) * K);
-    else        gWf.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.weights)), static_cast<uint64_t>(B) * K);
+    gX.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.x)),   static_cast<uint64_t>(B) * M * K);
+    gD.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.dst)), static_cast<uint64_t>(B) * M);
+    if (is_f16) gWh.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(static_cast<uintptr_t>(p.w)),  static_cast<uint64_t>(B) * K);
+    else        gWf.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.w)), static_cast<uint64_t>(B) * K);
 
     // Fast vectorized path for K == 4 (Qwen4 PLE depthwise conv): zero GetValue/SetValue!
     if (K == 4u) {

@@ -157,6 +157,12 @@ __aicore__ inline void unpack_iq3_xxs_slab512(
         vector_bool p32 = pset_b32(PAT_ALL);
         vdup(vmaskff, 0xFFu,       p32, MODE_ZEROING);
         vdup(vmask0f, 0x0Fu,       p32, MODE_ZEROING);
+        // Broadcast the 4 low sign bits into bytes 0..3 of a u32 without a LUT:
+        //   0x00204081 = (1 << 0) | (1 << 7) | (1 << 14) | (1 << 21)
+        // For s in [0, 15], byte k of (s * 0x00204081) holds bit k in its LSB
+        // (shifts: bit0 -> 0, bit1 -> 8, bit2 -> 16, bit3 -> 24). Masking with
+        // 0x01010101 isolates each sign bit, then multiplying by 0xFF builds the
+        // per-byte XOR mask for branchless two's-complement negate: (x ^ mask) + s.
         vdup(v0101,   0x01010101u, p32, MODE_ZEROING);
         vdup(vcst,    0x00204081u, p32, MODE_ZEROING);
         vdup(vff,     0xFFu,       p32, MODE_ZEROING);
