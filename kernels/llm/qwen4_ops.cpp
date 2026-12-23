@@ -547,19 +547,19 @@ extern "C" __global__ __aicore__ void asckit_k_top_k_mask_f32(asckit_top_k_mask_
 
 // ---------------------------------------------------------------------------
 // 5. Exact deterministic row-wise ARGSORT (F32 -> I32 indices, cols <= 1024)
-//    op == 0: ascending, op == 1: descending. Ties broken by smaller index.
+//    descending == 0: ascending, 1: descending. Ties broken by smaller index.
 //    Targets Qwen4 ffn_moe_argsort [256] (eliminates 40 CPU splits/tok!).
 // ---------------------------------------------------------------------------
-extern "C" __global__ __aicore__ void asckit_k_argsort_f32(asckit_ewise_params_t p) {
+extern "C" __global__ __aicore__ void asckit_k_argsort_f32(asckit_argsort_params_t p) {
     const uint64_t rows  = p.rows;
-    const uint32_t cols  = static_cast<uint32_t>(p.cols);
-    const bool desc      = (p.op != 0u);
-    const uint32_t top_k = p.b_mode;  // 0 = full sort, >0 = exact top_k prefix (rest unspecified)
+    const uint32_t cols  = p.cols;
+    const bool desc      = (p.descending != 0u);
+    const uint32_t top_k = p.top_k;  // 0 = full sort, >0 = exact top_k prefix (rest unspecified)
     if (rows == 0u || cols == 0u || cols > 1024u) return;
 
     AscendC::GlobalTensor<float>   gS;
     AscendC::GlobalTensor<int32_t> gD;
-    gS.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.a)), rows * cols);
+    gS.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(p.src)), rows * cols);
     gD.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(static_cast<uintptr_t>(p.dst)), rows * cols);
 
     AscendC::TPipe pipe;

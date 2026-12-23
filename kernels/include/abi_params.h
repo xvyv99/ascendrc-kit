@@ -514,9 +514,20 @@ typedef struct asckit_batched_dot_params {
     uint32_t is_f16;
 } asckit_batched_dot_params_t;
 
+typedef struct asckit_argsort_params {
+    uint64_t src;     // [rows, cols] float32
+    uint64_t dst;     // [rows, cols] int32
+    uint64_t rows;
+    uint32_t cols;
+    uint32_t descending;
+    uint32_t top_k;   // 0 = full sort, >0 = exact top_k prefix
+    uint32_t reserved;
+} asckit_argsort_params_t;
+
 ASCKIT_CHECK_ABI(asckit_act_params_t);
 ASCKIT_CHECK_ABI(asckit_act_fused_params_t);
 ASCKIT_CHECK_ABI(asckit_batched_dot_params_t);
+ASCKIT_CHECK_ABI(asckit_argsort_params_t);
 ASCKIT_CHECK_ABI(asckit_norm_params_t);
 ASCKIT_CHECK_ABI(asckit_rope_params_t);
 ASCKIT_CHECK_ABI(asckit_rms_rope_params_t);
