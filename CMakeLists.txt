@@ -17,6 +17,7 @@ option(ASCKIT_BUILD_STATIC         "Build static library libasckit.a"           
 option(ASCKIT_BUILD_SHARED         "Build shared library libasckit.so"              ON)
 option(ASCKIT_DEFAULT_SHARED       "Alias asckit::asckit to shared library"         ON)
 option(ASCKIT_ENABLE_GGML_ADAPTER  "Build optional ggml block adapter layer"        ON)
+option(ASCKIT_BUILD_LLAMA_BACKEND  "Build out-of-tree llama.cpp ggml-ascendrc plugin" OFF)
 option(ASCKIT_HOTLOAD_KERNELS      "Allow ASCKIT_KERNEL_DIR .o override at runtime" OFF)
 option(ASCKIT_ENABLE_TESTS         "Build GTest unit tests"                         OFF)
 option(ASCKIT_ENABLE_BENCH         "Build micro-benchmarks"                         OFF)
@@ -489,4 +490,8 @@ endif()
 
 if(ASCKIT_ENABLE_EXAMPLES)
     add_subdirectory(examples)
+endif()
+
+if(ASCKIT_BUILD_LLAMA_BACKEND)
+    add_subdirectory(backends/ggml-ascendrc)
 endif()
