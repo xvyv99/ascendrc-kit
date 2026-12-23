@@ -29,7 +29,7 @@ namespace {
 //   GGML_ASCENDRC_DENSE_Q4         - 0 (default) off; 1=output.weight Q6_K, 2=+Q8_0, 3=+Q5_K -> Q4_0 i4nz
 //   GGML_ASCENDRC_Q5K_COMPACT      - 0 disables compact Q5_K packing
 //   GGML_ASCENDRC_IQ3_COMPACT      - 0 disables compact IQ3 packing
-//   GGML_ASCENDRC_IQ3_COMPACT_MAX  - max expert slices/layer packed with compact IQ3
+//   GGML_ASCENDRC_IQ3_COMPACT_MAX  - exclusive upper bound on blk.<il> index for compact IQ3 (-1 = no cap, 0 disables blk.*)
 //   GGML_ASCENDRC_IQ4_XS           - 0 disables IQ4_XS compact packing
 //   GGML_ASCENDRC_IQ3_I4NZ         - 0 forces lossless compact unpack instead of IQ3->q4_odd (IQ3_XXS 62->60)
 //   GGML_ASCENDRC_MMAP_BUFT        - 1 enables buffer_from_host_ptr device capability
@@ -397,4 +397,15 @@ ggml_backend_reg_t ggml_backend_ascendrc_reg(void) {
     return &reg;
 }
 
+static int ggml_backend_ascendrc_score(void) {
+    uint32_t cnt = 0;
+    if (aclrtGetDeviceCount(&cnt) != ACL_SUCCESS) {
+        if (aclInit(nullptr) != ACL_SUCCESS || aclrtGetDeviceCount(&cnt) != ACL_SUCCESS) {
+            return 0;
+        }
+    }
+    return cnt > 0 ? 1 : 0;
+}
+
 GGML_BACKEND_DL_IMPL(ggml_backend_ascendrc_reg)
+GGML_BACKEND_DL_SCORE_IMPL(ggml_backend_ascendrc_score)

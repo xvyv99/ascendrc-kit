@@ -24,6 +24,18 @@ set(ASCKIT_CANN_RUNTIME_INCLUDE_DIRS
     "${ASCKIT_CANN_ROOT}/aarch64-linux/include/experiment/msprof"
 )
 
+foreach(_req_dir
+    "${ASCKIT_CANN_ROOT}/aarch64-linux/pkg_inc/runtime"
+    "${ASCKIT_CANN_ROOT}/aarch64-linux/ascendc/include/basic_api"
+    "${ASCKIT_CANN_ROOT}/aarch64-linux/asc/include/adv_api"
+)
+    if(NOT EXISTS "${_req_dir}")
+        message(FATAL_ERROR
+            "Missing required CANN directory: ${_req_dir}. "
+            "AscendRC Kit is only tested with CANN 9.2.5 on Ascend 310B1.")
+    endif()
+endforeach()
+
 find_program(ASCKIT_BISHENG_EXECUTABLE
     NAMES bisheng ccec
     HINTS "${ASCKIT_CANN_ROOT}/bin" "${ASCKIT_CANN_ROOT}/compiler/bin"

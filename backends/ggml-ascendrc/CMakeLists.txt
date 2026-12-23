@@ -98,3 +98,13 @@ target_link_libraries(ggml-ascendrc
 install(TARGETS ggml-ascendrc
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
+
+if(ASCKIT_ENABLE_TESTS)
+    add_executable(ggml_ascendrc_smoke test_plugin_load.cpp)
+    target_link_libraries(ggml_ascendrc_smoke PRIVATE ${CMAKE_DL_LIBS})
+    add_dependencies(ggml_ascendrc_smoke ggml-ascendrc)
+    add_test(
+        NAME ggml_ascendrc_smoke
+        COMMAND ggml_ascendrc_smoke "$<TARGET_FILE:ggml-ascendrc>"
+    )
+endif()

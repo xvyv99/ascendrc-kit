@@ -37,6 +37,19 @@
         "ASCKIT_ENABLE_BENCH": "OFF",
         "ASCKIT_ENABLE_EXAMPLES": "OFF"
       }
+    },
+    {
+      "name": "llama-backend",
+      "displayName": "Release + ggml-ascendrc plugin (pass -DLLAMA_CPP_DIR=...)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/llama-backend",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "ASCKIT_BUILD_STATIC": "OFF",
+        "ASCKIT_BUILD_SHARED": "ON",
+        "ASCKIT_BUILD_LLAMA_BACKEND": "ON",
+        "ASCKIT_ENABLE_TESTS": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -47,6 +60,10 @@
     {
       "name": "release",
       "configurePreset": "release"
+    },
+    {
+      "name": "llama-backend",
+      "configurePreset": "llama-backend"
     }
   ],
   "testPresets": [
