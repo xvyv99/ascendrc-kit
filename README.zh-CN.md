@@ -125,12 +125,15 @@ cmake --install build
 
 ## 接入上游 `llama.cpp`
 
-构建好上游 `llama.cpp` (`-DBUILD_SHARED_LIBS=ON`) 后, 在编译本仓库时打开 `-DASCKIT_BUILD_LLAMA_BACKEND=ON -DLLAMA_CPP_DIR=/path/to/llama.cpp` 即可产出 `libggml-ascendrc.so`. 运行时通过环境变量加载:
+构建好上游 `llama.cpp` (`-DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON`) 后, 在编译本仓库时打开 `-DASCKIT_BUILD_LLAMA_BACKEND=ON -DLLAMA_CPP_DIR=/path/to/llama.cpp` 即可产出 `libggml-ascendrc.so`. 运行时通过环境变量加载:
 
 ```bash
 export GGML_BACKEND_PATH="$PWD/install/lib/libggml-ascendrc.so"
 /path/to/llama.cpp/build/bin/llama-bench -m /path/to/model.gguf -ngl 99 -p 128,512 -n 64 -t 3
 ```
+
+> [!WARNING]
+> 若上游 `llama.cpp` 构建时未开启 `-DGGML_BACKEND_DL=ON` (默认 `OFF`), `llama-cli` 会静默跳过 `GGML_BACKEND_PATH` 并回退到 CPU. 请在构建上游时加上 `-DGGML_BACKEND_DL=ON`, 或在 `llama-cli` 的 `-ngl 99` **之前**显式传入 `--device AscendRC0`.
 
 完整的构建参数, 已验证 commit 与 `GGML_ASCENDRC_*` 环境变量见 [backends/ggml-ascendrc/README.md](backends/ggml-ascendrc/README.md).
 

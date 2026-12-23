@@ -127,12 +127,15 @@ When `-DASCKIT_BUILD_LLAMA_BACKEND=ON` is set, `<prefix>/lib/libggml-ascendrc.so
 
 ## Using with Upstream `llama.cpp`
 
-After building upstream `llama.cpp` (`-DBUILD_SHARED_LIBS=ON`), enable `-DASCKIT_BUILD_LLAMA_BACKEND=ON -DLLAMA_CPP_DIR=/path/to/llama.cpp` to build `libggml-ascendrc.so`, then load it at runtime via `GGML_BACKEND_PATH`:
+After building upstream `llama.cpp` (`-DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON`), enable `-DASCKIT_BUILD_LLAMA_BACKEND=ON -DLLAMA_CPP_DIR=/path/to/llama.cpp` to build `libggml-ascendrc.so`, then load it at runtime via `GGML_BACKEND_PATH`:
 
 ```bash
 export GGML_BACKEND_PATH="$PWD/install/lib/libggml-ascendrc.so"
 /path/to/llama.cpp/build/bin/llama-bench -m /path/to/model.gguf -ngl 99 -p 128,512 -n 64 -t 3
 ```
+
+> [!WARNING]
+> If upstream `llama.cpp` was built without `-DGGML_BACKEND_DL=ON` (default `OFF`), `llama-cli` silently skips `GGML_BACKEND_PATH` and falls back to CPU. Either build upstream with `-DGGML_BACKEND_DL=ON`, or pass `--device AscendRC0` **before** `-ngl 99`.
 
 See [backends/ggml-ascendrc/README.md](backends/ggml-ascendrc/README.md) for full build options, tested upstream commit, and `GGML_ASCENDRC_*` environment variables.
 

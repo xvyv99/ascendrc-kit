@@ -13,7 +13,8 @@ Out-of-tree `llama.cpp` backend plugin for **Ascend 310B RC** (`dav-m300`), buil
 git clone https://github.com/ggml-org/llama.cpp.git
 cmake -S llama.cpp -B llama.cpp/build \
   -DCMAKE_BUILD_TYPE=Release \
-  -DBUILD_SHARED_LIBS=ON
+  -DBUILD_SHARED_LIBS=ON \
+  -DGGML_BACKEND_DL=ON
 cmake --build llama.cpp/build --target llama-bench llama-cli llama-server -j"$(nproc)"
 ```
 
@@ -50,11 +51,14 @@ export GGML_BACKEND_PATH=/path/to/ascendrc-kit/install/lib/libggml-ascendrc.so
 # Benchmark
 /path/to/llama.cpp/build/bin/llama-bench -m /path/to/model.gguf -ngl 99 -p 128,512 -n 64 -t 3
 
-# Interactive CLI
-/path/to/llama.cpp/build/bin/llama-cli -m /path/to/model.gguf -ngl 99 -t 3
+# Interactive CLI (put --device AscendRC0 before -ngl 99 if GGML_BACKEND_DL=OFF)
+/path/to/llama.cpp/build/bin/llama-cli -m /path/to/model.gguf --device AscendRC0 -ngl 99 -t 3
 ```
 
 You should see `load_backend: loaded AscendRC backend from ...` in stderr.
+
+> [!WARNING]
+> If upstream `llama.cpp` was built with the default `-DGGML_BACKEND_DL=OFF`, `cpu` is statically registered and `llama-cli` silently skips auto-loading `GGML_BACKEND_PATH` (falling back to CPU!). Either build upstream `llama.cpp` with `-DGGML_BACKEND_DL=ON` (recommended above) or pass `--device AscendRC0` **before** `-ngl 99`.
 
 ## Supported Weight Formats
 
