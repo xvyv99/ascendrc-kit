@@ -109,7 +109,17 @@ typedef struct asckit_iq_id_params {
     uint32_t n_used;
     uint32_t n_b;           // 1 (shared A) or n_used (per-slot A)
     uint32_t n_tokens;
+    uint64_t A_q;           // optional pre-quantized int8 A [n_tokens*n_b, K] in (kh, [even8, odd8], 32) order
+    uint64_t A_sc;          // optional pre-quantized fp32 scales [n_tokens*n_b, K/32] in (kh, [even8, odd8]) order
 } asckit_iq_id_params_t;
+
+typedef struct asckit_quant_a_eo_params {
+    uint64_t A_f32;
+    uint64_t A_q;
+    uint64_t A_sc;
+    uint32_t rows;
+    uint32_t K;
+} asckit_quant_a_eo_params_t;
 
 typedef struct asckit_ssm_conv_params {
     uint64_t sx;            // [d_conv - 1 + n_t, d_inner, n_s] float32
@@ -494,8 +504,32 @@ typedef struct asckit_act_fused_params {
     uint32_t flags;     // bit0: gate_bcast, bit1: mul_bcast
 } asckit_act_fused_params_t;
 
+#define ASCKIT_VEC_CHAIN_MAX_OPS 32
+
+typedef struct asckit_vec_desc {
+    uint64_t src0;
+    uint64_t src1;
+    uint64_t dst;
+    uint32_t op;       // ASCKIT_VEC_*
+    uint32_t subop;    // unary/glu op, or b_mode for ewise (0=same, 1=row, 2=scalar)
+    uint32_t rows;
+    uint32_t cols;
+    float    alpha;    // scale / lo / fill / eps
+    float    beta;     // bias / hi
+    uint32_t flags;    // bit0: has_w for rms_norm
+    uint32_t reserved;
+} asckit_vec_desc_t;
+
+typedef struct asckit_vec_chain_params {
+    uint64_t descs;
+    uint32_t count;
+    uint32_t reserved;
+} asckit_vec_chain_params_t;
+
 ASCKIT_CHECK_ABI(asckit_act_params_t);
 ASCKIT_CHECK_ABI(asckit_act_fused_params_t);
+ASCKIT_CHECK_ABI(asckit_vec_desc_t);
+ASCKIT_CHECK_ABI(asckit_vec_chain_params_t);
 ASCKIT_CHECK_ABI(asckit_norm_params_t);
 ASCKIT_CHECK_ABI(asckit_rope_params_t);
 ASCKIT_CHECK_ABI(asckit_rms_rope_params_t);

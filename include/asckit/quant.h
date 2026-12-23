@@ -28,6 +28,13 @@ ASCKIT_API asckit_status_t asckit_quant_dequant_q8_i8nz(asckit_ctx_t      ctx,
                                                         const aclFloat16* src_scales_nz,
                                                         aclFloat16*       dst_f16_nz);
 
+ASCKIT_API asckit_status_t asckit_quant_dequant_q8_i8nz_s256(asckit_ctx_t      ctx,
+                                                             int64_t           N,
+                                                             int64_t           K,
+                                                             const int8_t*     src_qs_i8nz,
+                                                             const aclFloat16* src_scales_nz,
+                                                             aclFloat16*       dst_f16_nd);
+
 ASCKIT_API asckit_status_t asckit_quant_dequant_q4_i4nz(asckit_ctx_t      ctx,
                                                         int64_t           n_elems,
                                                         const uint8_t*    src_qs_i4nz,

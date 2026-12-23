@@ -77,6 +77,24 @@ ASCKIT_API asckit_status_t asckit_quant_dequant_q8_i8nz(asckit_ctx_t      ctx,
     return launch_bundle(ctx, "dequant_q8", "asckit_k_dequant_q8_0_i8nz_to_f16", &args, sizeof(args));
 }
 
+ASCKIT_API asckit_status_t asckit_quant_dequant_q8_i8nz_s256(asckit_ctx_t      ctx,
+                                                             int64_t           N,
+                                                             int64_t           K,
+                                                             const int8_t*     src_qs_i8nz,
+                                                             const aclFloat16* src_scales_nz,
+                                                             aclFloat16*       dst_f16_nd) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (src_qs_i8nz == nullptr || src_scales_nz == nullptr || dst_f16_nd == nullptr ||
+        N <= 0 || (N % 128) != 0 || K != 256) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG,
+                         "asckit_quant_dequant_q8_i8nz_s256: invalid argument");
+    }
+    dequant_args_t args{ dev_addr(src_qs_i8nz), dev_addr(src_scales_nz), dev_addr(dst_f16_nd),
+                         static_cast<uint64_t>((N * K) / 32) };
+    return launch_bundle(ctx, "dequant_q8", "asckit_k_dequant_q8_0_i8nz_s256_to_f16", &args, sizeof(args));
+}
+
 ASCKIT_API asckit_status_t asckit_quant_dequant_q4_i4nz(asckit_ctx_t      ctx,
                                                         int64_t           n_elems,
                                                         const uint8_t*    src_qs_i4nz,
@@ -392,7 +410,7 @@ ASCKIT_API asckit_status_t asckit_quant_gemm_q8_i8nz_s256_m16(asckit_ctx_t      
                                                               float*            C_f32) {
     if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
     ctx->clear_error();
-    if (!dims_fit_u32(M, N, K) || M <= 0 || M > 16 || (N % 128) != 0 || K != 256 ||
+    if (!dims_fit_u32(M, N, K) || M <= 0 || M > 1024 || (N % 128) != 0 || K != 256 ||
         A_f32 == nullptr || B_qs_i8nz == nullptr || B_scales_nz == nullptr || C_f32 == nullptr) {
         return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_quant_gemm_q8_i8nz_s256_m16: invalid argument");
     }

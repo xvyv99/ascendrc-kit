@@ -622,7 +622,7 @@ ASCKIT_API asckit_status_t asckit_llm_batched_dot_m_f32(asckit_ctx_t ctx,
     if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
     ctx->clear_error();
     if (w == nullptr || x == nullptr || dst == nullptr ||
-        K <= 0 || K > 64 || M <= 0 || M > 64 || !fits_u32(batch) || batch <= 0) {
+        K <= 0 || K > 64 || M <= 0 || (K == 4 ? (M > 4096) : (M > 64)) || !fits_u32(batch) || batch <= 0) {
         return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_llm_batched_dot_m_f32: invalid argument");
     }
     asckit_moe_wsum_params_t p{};

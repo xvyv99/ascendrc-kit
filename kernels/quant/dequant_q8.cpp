@@ -172,3 +172,70 @@ extern "C" __global__ __aicore__ void asckit_k_dequant_q8_0_i8nz_to_f16(
         qDst.FreeTensor(lDst);
     }
 }
+
+// Convert Q8_0 i8nz-s256 -> row-major FP16 [N, 256] for high-M Cube GEMM (replaces 8x s256_m16!).
+//   qs:     [N/128, 8, 128, 32] int8
+//   scales: [N/128, 8, 128]     fp16
+//   dst:    [N, 256]            fp16
+extern "C" __global__ __aicore__ void asckit_k_dequant_q8_0_i8nz_s256_to_f16(
+    GM_ADDR qs_i8nz, GM_ADDR scales_nz, GM_ADDR dst_f16_nd, uint64_t n_blocks) {
+    if (n_blocks == 0) return;
+
+    constexpr uint32_t kTileBlks  = 8u;
+    constexpr uint32_t kTileSc    = kTileBlks * 128u;   // 1024 scales (2 KB)
+    constexpr uint32_t kTileElems = kTileSc * 32u;      // 32768 elems (32 KB int8 / 64 KB fp16)
+    const uint64_t n_tiles        = n_blocks / kTileSc;
+    const uint64_t total_elems    = n_blocks * 32u;
+
+    AscendC::GlobalTensor<int8_t> gQs;
+    AscendC::GlobalTensor<half>   gSc, gDst;
+    gQs.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(qs_i8nz), total_elems);
+    gSc.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(scales_nz), n_blocks);
+    gDst.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(dst_f16_nd), total_elems);
+
+    AscendC::TPipe pipe;
+    AscendC::TQue<AscendC::QuePosition::VECIN, 2>  qQs, qSc;
+    AscendC::TQue<AscendC::QuePosition::VECOUT, 2> qDst;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> bSc32;
+
+    // UB: 2*32(qQs) + 2*2(qSc) + 2*64(qDst) + 64(bSc32) -> too big (260K), use single-buf qDst -> 196 KB!
+    // Wait: 1*64 + 64 + 2*32 + 2*2 = 196 KB <= 248 KB.
+    pipe.InitBuffer(qQs,   2, kTileElems * sizeof(int8_t));
+    pipe.InitBuffer(qSc,   2, kTileSc * sizeof(half));
+    pipe.InitBuffer(qDst,  1, kTileElems * sizeof(half));
+    pipe.InitBuffer(bSc32, kTileElems * sizeof(half));
+
+    auto ubSc32 = bSc32.Get<half>();
+    const AscendC::BrcbRepeatParams brcb_p(2, 16);
+    const AscendC::DataCopyParams dcp_out(128u, 2u, 0u, 14u);
+
+    for (uint64_t nt = 0u; nt < n_tiles; ++nt) {
+        auto lQs = qQs.AllocTensor<int8_t>();
+        auto lSc = qSc.AllocTensor<half>();
+        AscendC::DataCopy(lQs, gQs[nt * kTileElems], kTileElems);
+        AscendC::DataCopy(lSc, gSc[nt * kTileSc],    kTileSc);
+        qQs.EnQue(lQs);
+        qSc.EnQue(lSc);
+
+        lQs = qQs.DeQue<int8_t>();
+        lSc = qSc.DeQue<half>();
+        auto lDst = qDst.AllocTensor<half>();
+
+        AscendC::Cast(lDst, lQs, AscendC::RoundMode::CAST_NONE, kTileElems);
+        AscendC::Brcb(ubSc32[0],  lSc, static_cast<uint8_t>(kTileSc / 8u), brcb_p);
+        AscendC::Brcb(ubSc32[16], lSc, static_cast<uint8_t>(kTileSc / 8u), brcb_p);
+        qQs.FreeTensor(lQs);
+        qSc.FreeTensor(lSc);
+        AscendC::PipeBarrier<PIPE_V>();
+
+        AscendC::Mul(lDst, lDst, ubSc32, kTileElems);
+        qDst.EnQue(lDst);
+
+        lDst = qDst.DeQue<half>();
+        const uint64_t row_base = nt * 128u * 256u;
+        for (uint32_t b = 0u; b < kTileBlks; ++b) {
+            AscendC::DataCopy(gDst[row_base + b * 32u], lDst[b * 4096u], dcp_out);
+        }
+        qDst.FreeTensor(lDst);
+    }
+}

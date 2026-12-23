@@ -376,6 +376,8 @@ static asckit_status_t launch_gemv_iq_id(asckit_ctx_t      ctx,
                                          int64_t           n_b,
                                          int64_t           n_tokens,
                                          const float*      A_f32,
+                                         const int8_t*     A_q_i8,
+                                         const float*      A_sc_f32,
                                          const uint8_t*    B_qs_base,
                                          size_t            b_qs_stride_bytes,
                                          const aclFloat16* B_scales_base,
@@ -410,8 +412,31 @@ static asckit_status_t launch_gemv_iq_id(asckit_ctx_t      ctx,
     p.n_used      = static_cast<uint32_t>(n_used);
     p.n_b         = static_cast<uint32_t>(n_b);
     p.n_tokens    = static_cast<uint32_t>(n_tokens);
+    p.A_q         = (A_q_i8 && A_sc_f32) ? dev_addr(A_q_i8) : 0u;
+    p.A_sc        = (A_q_i8 && A_sc_f32) ? dev_addr(A_sc_f32) : 0u;
     return launch_bundle(ctx, "gemv_iq", is_iq3 ? "asckit_k_gemv_iq3_xxs_id" : "asckit_k_gemv_iq4_xs_id",
                          &p, sizeof(p));
+}
+
+ASCKIT_API asckit_status_t asckit_ggml_quant_a_i8_eo_f32(asckit_ctx_t ctx,
+                                                         int64_t      rows,
+                                                         int64_t      K,
+                                                         const float* A_f32,
+                                                         int8_t*      A_q_i8,
+                                                         float*       A_sc_f32) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (A_f32 == nullptr || A_q_i8 == nullptr || A_sc_f32 == nullptr ||
+        rows <= 0 || K <= 0 || (K % 512) != 0) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_ggml_quant_a_i8_eo_f32: invalid argument");
+    }
+    asckit_quant_a_eo_params_t p{};
+    p.A_f32 = dev_addr(A_f32);
+    p.A_q   = dev_addr(A_q_i8);
+    p.A_sc  = dev_addr(A_sc_f32);
+    p.rows  = static_cast<uint32_t>(rows);
+    p.K     = static_cast<uint32_t>(K);
+    return launch_bundle(ctx, "gemv_iq", "asckit_k_quant_a_i8_eo_f32", &p, sizeof(p));
 }
 
 ASCKIT_API asckit_status_t asckit_ggml_gemv_iq3_xxs_id(asckit_ctx_t      ctx,
@@ -429,7 +454,7 @@ ASCKIT_API asckit_status_t asckit_ggml_gemv_iq3_xxs_id(asckit_ctx_t      ctx,
                                                        const int32_t*    ids_i32,
                                                        float*            C_f32) {
     return launch_gemv_iq_id(ctx, true, N, K, n_expert, n_used, n_b, n_tokens,
-                             A_f32, B_qs_base, b_qs_stride_bytes, B_scales_base, b_sc_stride_elems,
+                             A_f32, nullptr, nullptr, B_qs_base, b_qs_stride_bytes, B_scales_base, b_sc_stride_elems,
                              ids_i32, C_f32);
 }
 
@@ -448,7 +473,49 @@ ASCKIT_API asckit_status_t asckit_ggml_gemv_iq4_xs_id(asckit_ctx_t      ctx,
                                                       const int32_t*    ids_i32,
                                                       float*            C_f32) {
     return launch_gemv_iq_id(ctx, false, N, K, n_expert, n_used, n_b, n_tokens,
-                             A_f32, B_qs_base, b_qs_stride_bytes, B_scales_base, b_sc_stride_elems,
+                             A_f32, nullptr, nullptr, B_qs_base, b_qs_stride_bytes, B_scales_base, b_sc_stride_elems,
+                             ids_i32, C_f32);
+}
+
+ASCKIT_API asckit_status_t asckit_ggml_gemv_iq3_xxs_id_preq(asckit_ctx_t      ctx,
+                                                            int64_t           N,
+                                                            int64_t           K,
+                                                            int64_t           n_expert,
+                                                            int64_t           n_used,
+                                                            int64_t           n_b,
+                                                            int64_t           n_tokens,
+                                                            const float*      A_f32,
+                                                            const int8_t*     A_q_i8,
+                                                            const float*      A_sc_f32,
+                                                            const uint8_t*    B_qs_base,
+                                                            size_t            b_qs_stride_bytes,
+                                                            const aclFloat16* B_scales_base,
+                                                            size_t            b_sc_stride_elems,
+                                                            const int32_t*    ids_i32,
+                                                            float*            C_f32) {
+    return launch_gemv_iq_id(ctx, true, N, K, n_expert, n_used, n_b, n_tokens,
+                             A_f32, A_q_i8, A_sc_f32, B_qs_base, b_qs_stride_bytes, B_scales_base, b_sc_stride_elems,
+                             ids_i32, C_f32);
+}
+
+ASCKIT_API asckit_status_t asckit_ggml_gemv_iq4_xs_id_preq(asckit_ctx_t      ctx,
+                                                           int64_t           N,
+                                                           int64_t           K,
+                                                           int64_t           n_expert,
+                                                           int64_t           n_used,
+                                                           int64_t           n_b,
+                                                           int64_t           n_tokens,
+                                                           const float*      A_f32,
+                                                           const int8_t*     A_q_i8,
+                                                           const float*      A_sc_f32,
+                                                           const uint8_t*    B_qs_base,
+                                                           size_t            b_qs_stride_bytes,
+                                                           const aclFloat16* B_scales_base,
+                                                           size_t            b_sc_stride_elems,
+                                                           const int32_t*    ids_i32,
+                                                           float*            C_f32) {
+    return launch_gemv_iq_id(ctx, false, N, K, n_expert, n_used, n_b, n_tokens,
+                             A_f32, A_q_i8, A_sc_f32, B_qs_base, b_qs_stride_bytes, B_scales_base, b_sc_stride_elems,
                              ids_i32, C_f32);
 }
 

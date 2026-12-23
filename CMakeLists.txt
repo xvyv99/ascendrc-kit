@@ -115,6 +115,13 @@ asckit_add_kernel(
 )
 
 asckit_add_kernel(
+    NAME vec_chain
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/core/vec_chain.cpp"
+    ENTRIES
+        asckit_k_vec_chain_f32
+)
+
+asckit_add_kernel(
     NAME norm
     SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/kernels/core/norm.cpp"
     ENTRIES
@@ -194,6 +201,7 @@ asckit_add_kernel(
     ENTRIES
         asckit_k_gemv_iq3_xxs_id
         asckit_k_gemv_iq4_xs_id
+        asckit_k_quant_a_i8_eo_f32
 )
 
 asckit_add_kernel(
@@ -232,6 +240,7 @@ asckit_add_kernel(
     ENTRIES
         asckit_k_dequant_q8_0_planar_to_f16
         asckit_k_dequant_q8_0_i8nz_to_f16
+        asckit_k_dequant_q8_0_i8nz_s256_to_f16
 )
 
 asckit_add_kernel(

@@ -2,6 +2,8 @@
 
 #include "abi_params.h"
 #include "runtime/launch_helper.hpp"
+#include "runtime/memory.hpp"
+#include <cstring>
 
 namespace {
 using asckit::ops::dev_addr;
@@ -210,6 +212,34 @@ ASCKIT_API asckit_status_t asckit_core_glu(asckit_ctx_t    ctx,
     p.src0 = dev_addr(gate); p.src1 = dev_addr(up); p.dst = dev_addr(dst);
     p.n = static_cast<uint64_t>(n); p.op = static_cast<uint32_t>(op);
     return launch_bundle(ctx, "activation", dtype == ACL_FLOAT ? "asckit_k_glu_f32" : "asckit_k_glu_f16", &p, sizeof(p));
+}
+
+ASCKIT_API asckit_status_t asckit_core_vec_chain_f32(asckit_ctx_t                   ctx,
+                                                     const asckit_vec_chain_desc_t* descs,
+                                                     int32_t                        count) {
+    if (ctx == nullptr) return ASCKIT_ERR_INVALID_ARG;
+    ctx->clear_error();
+    if (descs == nullptr || count <= 0 || count > ASCKIT_VEC_CHAIN_MAX_OPS) {
+        return ctx->fail(ASCKIT_ERR_INVALID_ARG, "asckit_core_vec_chain_f32: invalid argument");
+    }
+    static_assert(sizeof(asckit_vec_chain_desc_t) == sizeof(asckit_vec_desc_t), "vec_desc ABI mismatch");
+    constexpr uint32_t kRingSlots = 64u;
+    constexpr size_t   kSlotBytes = ASCKIT_VEC_CHAIN_MAX_OPS * sizeof(asckit_vec_desc_t);
+    if (ctx->vec_desc_ring == nullptr) {
+        void* ring = nullptr;
+        asckit_status_t st = asckit::runtime::aligned_malloc(kRingSlots * kSlotBytes, 128u, &ring);
+        if (st != ASCKIT_OK) return st;
+        ctx->vec_desc_ring = static_cast<uint8_t*>(ring);
+        ctx->vec_desc_slot = 0u;
+    }
+    uint8_t* slot_ptr = ctx->vec_desc_ring + static_cast<size_t>(ctx->vec_desc_slot) * kSlotBytes;
+    ctx->vec_desc_slot = (ctx->vec_desc_slot + 1u) % kRingSlots;
+    std::memcpy(slot_ptr, descs, static_cast<size_t>(count) * sizeof(asckit_vec_desc_t));
+
+    asckit_vec_chain_params_t p{};
+    p.descs = dev_addr(slot_ptr);
+    p.count = static_cast<uint32_t>(count);
+    return launch_bundle(ctx, "vec_chain", "asckit_k_vec_chain_f32", &p, sizeof(p));
 }
 
 }  // extern "C"

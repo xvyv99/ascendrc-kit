@@ -117,6 +117,10 @@ ASCKIT_API asckit_status_t asckit_ctx_destroy(asckit_ctx_t ctx) {
         asckit::runtime::aligned_free(ctx->rope_sin_lut);
         ctx->rope_sin_lut = nullptr;
     }
+    if (ctx->vec_desc_ring != nullptr) {
+        asckit::runtime::aligned_free(ctx->vec_desc_ring);
+        ctx->vec_desc_ring = nullptr;
+    }
     ctx->rope_lut_rows = 0;
     ctx->rope_lut_hd   = 0;
     ctx->rope_lut_base = 0.0f;

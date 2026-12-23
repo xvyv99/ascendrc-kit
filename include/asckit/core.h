@@ -243,6 +243,41 @@ ASCKIT_API asckit_status_t asckit_core_glu(asckit_ctx_t    ctx,
                                            void*           dst,
                                            int64_t         n);
 
+/* -- Compact Vector-Chain Mega-Kernel (eliminates per-op launch tax) ------- */
+#define ASCKIT_VEC_CHAIN_MAX_OPS 32
+
+typedef enum asckit_vec_op {
+    ASCKIT_VEC_ADD      = 0,
+    ASCKIT_VEC_SUB      = 1,
+    ASCKIT_VEC_MUL      = 2,
+    ASCKIT_VEC_DIV      = 3,
+    ASCKIT_VEC_SCALE    = 4,
+    ASCKIT_VEC_CLAMP    = 5,
+    ASCKIT_VEC_FILL     = 6,
+    ASCKIT_VEC_COPY     = 7,
+    ASCKIT_VEC_UNARY    = 8,
+    ASCKIT_VEC_RMS_NORM = 9,
+    ASCKIT_VEC_GLU      = 10,
+} asckit_vec_op_t;
+
+typedef struct asckit_vec_chain_desc {
+    uint64_t src0;
+    uint64_t src1;
+    uint64_t dst;
+    uint32_t op;
+    uint32_t subop;
+    uint32_t rows;
+    uint32_t cols;
+    float    alpha;
+    float    beta;
+    uint32_t flags;
+    uint32_t reserved;
+} asckit_vec_chain_desc_t;
+
+ASCKIT_API asckit_status_t asckit_core_vec_chain_f32(asckit_ctx_t                   ctx,
+                                                     const asckit_vec_chain_desc_t* descs,
+                                                     int32_t                        count);
+
 /* -- Normalization & Softmax ----------------------------------------------- */
 
 ASCKIT_API asckit_status_t asckit_core_rms_norm_f32(asckit_ctx_t ctx,
